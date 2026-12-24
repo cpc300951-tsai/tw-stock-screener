@@ -13,9 +13,13 @@ on:
         required: false
         default: "9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101"
       max_finmind:
-        description: "本次最多回補幾家未同步公司（免費版建議 50~70）"
+        description: "本次最多回補幾家未同步公司之季報（免費版建議 60~80）"
         required: false
-        default: "60"
+        default: "75"
+      max_daily:
+        description: "本次最多回補幾家未同步公司之近一年日K（Yahoo Finance，建議 120~180）"
+        required: false
+        default: "160"
 
 permissions:
   contents: read
@@ -58,8 +62,9 @@ jobs:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
           PRIORITY="${{ github.event.inputs.stocks || '9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101' }}"
-          MAX_CNT="${{ github.event.inputs.max_finmind || '60' }}"
-          python3 -m pipeline.run_sync --mode live --max-finmind "$MAX_CNT" --stocks "$PRIORITY" || echo "[warn] Live sync exited non-zero; deploying preserved snapshot"
+          MAX_CNT="${{ github.event.inputs.max_finmind || '75' }}"
+          MAX_DAILY="${{ github.event.inputs.max_daily || '160' }}"
+          python3 -m pipeline.run_sync --mode live --max-daily "$MAX_DAILY" --max-finmind "$MAX_CNT" --stocks "$PRIORITY" || echo "[warn] Live sync exited non-zero; deploying preserved snapshot"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

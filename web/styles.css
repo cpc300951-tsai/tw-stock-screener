@@ -660,6 +660,18 @@ body {
 }
 .mini-tag.hold { background: #e0f2fe; color: #0369a1; }
 .mini-tag.fin { background: var(--na-bg); color: var(--na); border: 1px solid var(--na-border); }
+.mini-tag.sync { background: #f1f5f9; color: #64748b; border: 1px solid #e2e8f0; font-weight: 500; }
+
+.chart-empty-notice {
+  padding: 28px 18px;
+  text-align: center;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
 
 /* Price colors (Taiwan: red up, green down) */
 .tw-up { color: var(--tw-up); font-weight: 600; }

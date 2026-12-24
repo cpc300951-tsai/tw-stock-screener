@@ -141,6 +141,19 @@ class TestMetricsEngine(unittest.TestCase):
         self.assertGreater(dif[-1], 0)
         self.assertGreater(sig[-1], 0)
 
+    def test_quote_only_company_gracefully_included(self):
+        comp = CompanyInfo("1102", "亞泥", "01", "水泥工業", False, False)
+        bar = DailyBar("1102", "2026-12-23", 42.0, 42.8, 41.9, 42.5, 3_500_000, per=12.4, pbr=0.88)
+        res = compute_stock_metrics(comp, [], [bar])
+        self.assertEqual(res["sync_status"], "quote_only")
+        self.assertEqual(res["close"], 42.5)
+        self.assertEqual(res["cat6"]["per"], 12.4)
+        self.assertTrue(res["cat6"]["pass"])
+        self.assertIsNone(res["cat1"]["pass"])
+        self.assertIsNone(res["cat7"]["pass"])
+        self.assertEqual(res["score"], 1)
+        self.assertEqual(res["max_score"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

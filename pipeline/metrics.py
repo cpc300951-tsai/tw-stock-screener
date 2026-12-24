@@ -330,292 +330,91 @@ def compute_stock_metrics(
     financials: List[QuarterlyFinancial],
     bars: List[DailyBar],
 ) -> Dict[str, Any]:
-    """Compute all 8 categories of metrics for a single TWSE listed company."""
+    """Compute all 8 categories of metrics for a TWSE listed company.
+
+    Gracefully supports quote-only or partial-history companies so all ~1,000
+    TWSE listed stocks are always included while full 8Q/260D history syncs.
+    """
     qs = sorted(financials, key=lambda q: q.quarter)
     bs = sorted(bars, key=lambda b: b.date)
 
-    if len(qs) < 8 or len(bs) < 130:
-        raise ValueError(f"Insufficient history for {company.stock_id}: {len(qs)} quarters, {len(bs)} daily bars")
+    has_fin = len(qs) >= 8
+    has_tech = len(bs) >= 130
+    has_quote = len(bs) >= 1
 
-    last8 = qs[-8:]
-    last4 = qs[-4:]
-    q_last = qs[-1]
+    if has_fin and has_tech:
+        sync_status = "full"
+    elif has_fin or has_tech:
+        sync_status = "partial"
+    elif has_quote:
+        sync_status = "quote_only"
+    else:
+        sync_status = "listed_only"
 
     # Latest market quote
-    latest_bar = bs[-1]
-    prev_bar = bs[-2]
-    change = latest_bar.close - prev_bar.close
-    change_pct = (change / prev_bar.close * 100.0) if prev_bar.close > 0 else 0.0
-
-    # ============================================================
-    # Category 1: Cash Flow Statement Quality (TTM + 8Q AR trend)
-    # ============================================================
-    ocf_ttm = sum(q.operating_cf for q in last4)
-    icf_ttm = sum(q.investing_cf for q in last4)
-    fcf_fin_ttm = sum(q.financing_cf for q in last4)
-    capex_ttm = sum(abs(q.capex) for q in last4)
-    div_inv_ttm = sum(q.dividends_received_investing for q in last4)
-    net_income_ttm = sum(q.net_income for q in last4)
-    rev_ttm = sum(q.revenue for q in last4)
-    cogs_ttm = sum(q.cogs for q in last4)
-
-    adj_fcf_ttm = ocf_ttm - capex_ttm + div_inv_ttm
-    ocf_to_ni = _safe_div(ocf_ttm, net_income_ttm) if net_income_ttm > 0 else None
-    fcf_to_ni = _safe_div(adj_fcf_ttm, net_income_ttm) if net_income_ttm > 0 else None
-
-    ar_rev_series = [(_safe_div(q.accounts_receivable, q.revenue) or 0.0) for q in last8]
-    ar_slope = _ols_slope(ar_rev_series)
-    ar_first4 = mean(ar_rev_series[:4])
-    ar_last4 = mean(ar_rev_series[4:])
-    ar_consec_up = ar_rev_series[-1] > ar_rev_series[-2] > ar_rev_series[-3] > ar_rev_series[-4]
-    ar_trend_warning = (ar_slope > 0.008 and ar_last4 > ar_first4 * 1.06) or ar_consec_up
-
-    cf_structure_pass = ocf_ttm > 0 and icf_ttm < 0 and fcf_fin_ttm < 0
-    ocf_to_ni_pass = (ocf_to_ni is not None) and (ocf_to_ni > 1.0)
-    fcf_to_ni_pass = (fcf_to_ni is not None) and (fcf_to_ni >= 0.50)
-    ar_trend_pass = not ar_trend_warning
-
-    cat1_pass = None if company.is_financial else (ocf_to_ni_pass and ar_trend_pass and cf_structure_pass and fcf_to_ni_pass)
-    cat1_sub_pass = (
-        None
-        if company.is_financial
-        else sum([ocf_to_ni_pass, ar_trend_pass, cf_structure_pass, fcf_to_ni_pass])
-    )
-
-    # ============================================================
-    # Category 2: DuPont ROE Analysis (TTM)
-    # ============================================================
-    avg_assets = mean([q.total_assets for q in last4])
-    avg_equity = mean([q.total_equity for q in last4])
-
-    net_margin = _safe_div(net_income_ttm, rev_ttm) or 0.0
-    asset_turnover = _safe_div(rev_ttm, avg_assets) or 0.0
-    equity_multiplier = _safe_div(avg_assets, avg_equity) or 0.0
-    roe = net_margin * asset_turnover * equity_multiplier
-
-    if company.is_financial:
-        dupont_driver = "金融業高槓桿特性"
-    elif equity_multiplier >= 2.5:
-        dupont_driver = "槓桿驅動(留意利息風險)"
-    elif net_margin >= 0.15:
-        dupont_driver = "高淨利護城河型"
-    elif asset_turnover >= 1.0:
-        dupont_driver = "高週轉薄利多銷型"
+    if has_quote:
+        latest_bar = bs[-1]
+        trade_date = latest_bar.date
+        close_val = latest_bar.close
+        volume_lots = int(latest_bar.volume // 1000)
+        if len(bs) >= 2:
+            prev_close = bs[-2].close
+            change = latest_bar.close - prev_close
+            change_pct = (change / prev_close * 100.0) if prev_close > 0 else 0.0
+        else:
+            change = latest_bar.close - latest_bar.open
+            change_pct = (change / latest_bar.open * 100.0) if latest_bar.open > 0 else 0.0
     else:
-        dupont_driver = "均衡型"
+        latest_bar = None
+        trade_date = ""
+        close_val = None
+        volume_lots = 0
+        change = None
+        change_pct = None
 
-    cat2_pass = (roe >= 0.10 and equity_multiplier < 2.5) if not company.is_financial else (roe >= 0.08)
+    # ============================================================
+    # Categories 1 ~ 5: Fundamentals (when >= 8 quarters available)
+    # ============================================================
+    eps_ttm: Optional[float] = None
+    if has_fin:
+        last8 = qs[-8:]
+        last4 = qs[-4:]
+        q_last = qs[-1]
+        latest_quarter = q_last.quarter
 
-    # 8Q quarterly DuPont history for drawer chart
-    dupont_8q = []
-    for q in last8:
-        q_nm = (_safe_div(q.net_income, q.revenue) or 0.0) * 100
-        q_at = (_safe_div(q.revenue * 4, q.total_assets) or 0.0)
-        q_em = (_safe_div(q.total_assets, q.total_equity) or 0.0)
-        q_roe = (q_nm / 100.0) * q_at * q_em * 100
-        dupont_8q.append(
-            {
-                "quarter": q.quarter,
-                "roe": _round(q_roe, 2),
-                "net_margin": _round(q_nm, 2),
-                "asset_turnover": _round(q_at, 2),
-                "leverage": _round(q_em, 2),
-            }
+        # Category 1: Cash Flow Statement Quality
+        ocf_ttm = sum(q.operating_cf for q in last4)
+        icf_ttm = sum(q.investing_cf for q in last4)
+        fcf_fin_ttm = sum(q.financing_cf for q in last4)
+        capex_ttm = sum(abs(q.capex) for q in last4)
+        div_inv_ttm = sum(q.dividends_received_investing for q in last4)
+        net_income_ttm = sum(q.net_income for q in last4)
+        rev_ttm = sum(q.revenue for q in last4)
+        cogs_ttm = sum(q.cogs for q in last4)
+
+        adj_fcf_ttm = ocf_ttm - capex_ttm + div_inv_ttm
+        ocf_to_ni = _safe_div(ocf_ttm, net_income_ttm) if net_income_ttm > 0 else None
+        fcf_to_ni = _safe_div(adj_fcf_ttm, net_income_ttm) if net_income_ttm > 0 else None
+
+        ar_rev_series = [(_safe_div(q.accounts_receivable, q.revenue) or 0.0) for q in last8]
+        ar_slope = _ols_slope(ar_rev_series)
+        ar_first4 = mean(ar_rev_series[:4])
+        ar_last4 = mean(ar_rev_series[4:])
+        ar_consec_up = ar_rev_series[-1] > ar_rev_series[-2] > ar_rev_series[-3] > ar_rev_series[-4]
+        ar_trend_warning = (ar_slope > 0.008 and ar_last4 > ar_first4 * 1.06) or ar_consec_up
+
+        cf_structure_pass = ocf_ttm > 0 and icf_ttm < 0 and fcf_fin_ttm < 0
+        ocf_to_ni_pass = (ocf_to_ni is not None) and (ocf_to_ni > 1.0)
+        fcf_to_ni_pass = (fcf_to_ni is not None) and (fcf_to_ni >= 0.50)
+        ar_trend_pass = not ar_trend_warning
+
+        cat1_pass = None if company.is_financial else (ocf_to_ni_pass and ar_trend_pass and cf_structure_pass and fcf_to_ni_pass)
+        cat1_sub_pass = (
+            None
+            if company.is_financial
+            else sum([ocf_to_ni_pass, ar_trend_pass, cf_structure_pass, fcf_to_ni_pass])
         )
-
-    # ============================================================
-    # Category 3: Balance Sheet Defense (Good Debt & Inventory)
-    # ============================================================
-    total_debt_ratio = (_safe_div(q_last.total_liabilities, q_last.total_assets) or 0.0) * 100.0
-    good_debt = q_last.contract_liabilities + q_last.accounts_payable
-    adj_debt_ratio = (max(0.0, q_last.total_liabilities - good_debt) / q_last.total_assets * 100.0) if q_last.total_assets > 0 else 0.0
-    good_debt_ratio = (_safe_div(good_debt, q_last.total_assets) or 0.0) * 100.0
-
-    inv_series = [q.inventory for q in last8]
-    dio_series = [
-        ((q.inventory / (q.cogs * 4.0)) * 365.0) if q.cogs > 0 else 0.0 for q in last8
-    ]
-    avg_inv_4q = mean([q.inventory for q in last4])
-    dio_ttm = ((avg_inv_4q / cogs_ttm) * 365.0) if cogs_ttm > 0 else 0.0
-
-    low_inv_industry = (q_last.inventory / q_last.total_assets < 0.01) if q_last.total_assets > 0 else True
-    if low_inv_industry or company.is_financial:
-        inv_warning = False
-    else:
-        inv_mean = mean(inv_series) or 1.0
-        dio_mean = mean(dio_series) or 1.0
-        inv_slope_rel = _ols_slope(inv_series) / inv_mean
-        dio_slope_rel = _ols_slope(dio_series) / dio_mean
-        inv_rising = inv_slope_rel > 0.025 and mean(inv_series[4:]) > mean(inv_series[:4]) * 1.10
-        dio_rising = dio_slope_rel > 0.02 and mean(dio_series[4:]) > mean(dio_series[:4]) * 1.08
-        inv_warning = inv_rising and dio_rising
-
-    debt_pass = adj_debt_ratio < 50.0
-    inv_pass = not inv_warning
-    cat3_pass = None if company.is_financial else (debt_pass and inv_pass)
-
-    # ============================================================
-    # Category 4: Short-Term Solvency
-    # ============================================================
-    current_ratio = (_safe_div(q_last.current_assets, q_last.current_liabilities) or 0.0) * 100.0
-    current_ratio_pass = current_ratio > 105.0
-
-    short_term_debt = (
-        q_last.short_term_borrowings
-        + q_last.short_term_notes_payable
-        + q_last.current_portion_long_term_debt
-    )
-    liquid_cash_ar = q_last.cash_and_equivalents + q_last.accounts_receivable
-    if short_term_debt <= 0:
-        short_debt_coverage = None
-        short_debt_pass = True
-        no_short_debt = True
-    else:
-        short_debt_coverage = (liquid_cash_ar / short_term_debt) * 100.0
-        short_debt_pass = short_debt_coverage > 100.0
-        no_short_debt = False
-
-    cat4_pass = None if company.is_financial else (current_ratio_pass and short_debt_pass)
-
-    # ============================================================
-    # Category 5: Recent 4Q EPS Positive & Consecutive YoY Growth
-    # ============================================================
-    eps_4q_details = []
-    all_eps_pos = True
-    all_eps_yoy_pos = True
-    for idx in range(4, 8):
-        cur_q = last8[idx]
-        prev_q = last8[idx - 4]
-        is_pos = cur_q.eps > 0
-        is_yoy_up = cur_q.eps > prev_q.eps
-        yoy_pct = ((cur_q.eps - prev_q.eps) / abs(prev_q.eps) * 100.0) if prev_q.eps != 0 else None
-        all_eps_pos = all_eps_pos and is_pos
-        all_eps_yoy_pos = all_eps_yoy_pos and is_yoy_up
-        eps_4q_details.append(
-            {
-                "quarter": cur_q.quarter,
-                "eps": _round(cur_q.eps, 2),
-                "prev_year_eps": _round(prev_q.eps, 2),
-                "yoy_pct": _round(yoy_pct, 1),
-                "pass": is_pos and is_yoy_up,
-            }
-        )
-    eps_ttm = sum(q.eps for q in last4)
-    cat5_pass = all_eps_pos and all_eps_yoy_pos
-
-    # ============================================================
-    # Category 6: Valuation (PER / PBR)
-    # ============================================================
-    per = latest_bar.per
-    if per is None and eps_ttm > 0:
-        per = latest_bar.close / eps_ttm
-    pbr = latest_bar.pbr
-    cat6_pass = (per is not None and 0 < per <= 18.0) and (pbr is not None and 0 < pbr <= 2.0)
-
-    # ============================================================
-    # Category 7: Technical Analysis (Daily)
-    # ============================================================
-    closes = [b.close for b in bs]
-    vols = [float(b.volume) for b in bs]
-
-    vol_ma20 = mean(vols[-20:])
-    vol_ma60 = mean(vols[-60:])
-    vol_ma120 = mean(vols[-120:])
-    vol_ma20_6m_ago = mean(vols[-140:-120]) if len(vols) >= 140 else mean(vols[-120:-100])
-    vol_6m_growth = ((vol_ma20 - vol_ma20_6m_ago) / vol_ma20_6m_ago) if vol_ma20_6m_ago > 0 else 0.0
-    max_day_spike = (max(vols[-20:]) / vol_ma20) if vol_ma20 > 0 else 0.0
-    vol_uptrend_pass = (
-        (vol_ma20 > vol_ma60 > vol_ma120)
-        and (0.20 <= vol_6m_growth <= 2.00)
-        and (max_day_spike < 4.5)
-    )
-
-    dif_series, sig_series, osc_series = compute_macd(closes, 12, 26, 9)
-    dif_latest = dif_series[-1]
-    sig_latest = sig_series[-1]
-    osc_latest = osc_series[-1]
-    macd_above_zero_pass = dif_latest > 0 and sig_latest > 0
-    cat7_pass = vol_uptrend_pass and macd_above_zero_pass
-
-    # ============================================================
-    # Category 8: 12 Volume-Price Relationships (Daily)
-    # ============================================================
-    vp = evaluate_volume_price_patterns(bs)
-    cat8_pass = vp["bullish_pass"]
-
-    # ============================================================
-    # Composite Pass Score (out of applicable categories: 8 or 5)
-    # ============================================================
-    cat_flags = {
-        "cat1": cat1_pass,
-        "cat2": cat2_pass,
-        "cat3": cat3_pass,
-        "cat4": cat4_pass,
-        "cat5": cat5_pass,
-        "cat6": cat6_pass,
-        "cat7": cat7_pass,
-        "cat8": cat8_pass,
-    }
-    applicable = [v for v in cat_flags.values() if v is not None]
-    score = sum(1 for v in applicable if v is True)
-    max_score = len(applicable)
-
-    # Compact daily chart payload (last 120 trading days ~6 months)
-    # Row schema: [date, open, high, low, close, vol_lots, ma60, ma120, vma20, vma60, dif, sig, osc]
-    ma60_all = _sma_series(closes, 60)
-    ma120_all = _sma_series(closes, 120)
-    vma20_all = _sma_series(vols, 20)
-    vma60_all = _sma_series(vols, 60)
-    chart_slice = 120
-    daily_chart = []
-    start_c = len(bs) - chart_slice
-    for i in range(start_c, len(bs)):
-        b = bs[i]
-        daily_chart.append(
-            [
-                b.date,
-                _round(b.open, 2),
-                _round(b.high, 2),
-                _round(b.low, 2),
-                _round(b.close, 2),
-                int(b.volume // 1000),
-                _round(ma60_all[i], 2),
-                _round(ma120_all[i], 2),
-                _round((vma20_all[i] or 0) / 1000.0, 1) if vma20_all[i] is not None else None,
-                _round((vma60_all[i] or 0) / 1000.0, 1) if vma60_all[i] is not None else None,
-                _round(dif_series[i], 3),
-                _round(sig_series[i], 3),
-                _round(osc_series[i], 3),
-            ]
-        )
-
-    # 8Q trend arrays for drawer mini-charts
-    trend_8q = {
-        "quarters": [q.quarter for q in last8],
-        "ar_rev_pct": [_round(v * 100, 1) for v in ar_rev_series],
-        "inventory_m": [_round(v / 1000.0, 1) for v in inv_series],  # 百萬元
-        "dio": [_round(v, 1) for v in dio_series],
-        "eps": [_round(q.eps, 2) for q in last8],
-        "dupont": dupont_8q,
-    }
-
-    return {
-        "stock_id": company.stock_id,
-        "name": company.name,
-        "industry_code": company.industry_code,
-        "industry_name": company.industry_name,
-        "is_financial": company.is_financial,
-        "is_holding": company.is_holding,
-        "latest_quarter": q_last.quarter,
-        "trade_date": latest_bar.date,
-        "close": _round(latest_bar.close, 2),
-        "change": _round(change, 2),
-        "change_pct": _round(change_pct, 2),
-        "volume_lots": int(latest_bar.volume // 1000),
-        "score": score,
-        "max_score": max_score,
-        "cat_pass": cat_flags,
-        "cat1": {
+        cat1_obj = {
             "pass": cat1_pass,
             "sub_pass": cat1_sub_pass,
             "ocf_ttm_m": _round(ocf_ttm / 1000.0, 1),
@@ -633,16 +432,85 @@ def compute_stock_metrics(
             "ar_rev_latest_pct": _round(ar_rev_series[-1] * 100, 1),
             "ar_trend_warning": ar_trend_warning,
             "ar_trend_pass": ar_trend_pass,
-        },
-        "cat2": {
+        }
+
+        # Category 2: DuPont ROE Analysis (TTM)
+        avg_assets = mean([q.total_assets for q in last4])
+        avg_equity = mean([q.total_equity for q in last4])
+
+        net_margin = _safe_div(net_income_ttm, rev_ttm) or 0.0
+        asset_turnover = _safe_div(rev_ttm, avg_assets) or 0.0
+        equity_multiplier = _safe_div(avg_assets, avg_equity) or 0.0
+        roe = net_margin * asset_turnover * equity_multiplier
+
+        if company.is_financial:
+            dupont_driver = "金融業高槓桿特性"
+        elif equity_multiplier >= 2.5:
+            dupont_driver = "槓桿驅動(留意利息風險)"
+        elif net_margin >= 0.15:
+            dupont_driver = "高淨利護城河型"
+        elif asset_turnover >= 1.0:
+            dupont_driver = "高週轉薄利多銷型"
+        else:
+            dupont_driver = "均衡型"
+
+        cat2_pass = (roe >= 0.10 and equity_multiplier < 2.5) if not company.is_financial else (roe >= 0.08)
+        cat2_obj = {
             "pass": cat2_pass,
             "roe_pct": _round(roe * 100, 2),
             "net_margin_pct": _round(net_margin * 100, 2),
             "asset_turnover": _round(asset_turnover, 2),
             "leverage": _round(equity_multiplier, 2),
             "driver": dupont_driver,
-        },
-        "cat3": {
+        }
+
+        dupont_8q = []
+        for q in last8:
+            q_nm = (_safe_div(q.net_income, q.revenue) or 0.0) * 100
+            q_at = (_safe_div(q.revenue * 4, q.total_assets) or 0.0)
+            q_em = (_safe_div(q.total_assets, q.total_equity) or 0.0)
+            q_roe = (q_nm / 100.0) * q_at * q_em * 100
+            dupont_8q.append(
+                {
+                    "quarter": q.quarter,
+                    "roe": _round(q_roe, 2),
+                    "net_margin": _round(q_nm, 2),
+                    "asset_turnover": _round(q_at, 2),
+                    "leverage": _round(q_em, 2),
+                }
+            )
+
+        # Category 3: Balance Sheet Defense
+        total_debt_ratio = (_safe_div(q_last.total_liabilities, q_last.total_assets) or 0.0) * 100.0
+        good_debt = q_last.contract_liabilities + q_last.accounts_payable
+        adj_debt_ratio = (
+            max(0.0, q_last.total_liabilities - good_debt) / q_last.total_assets * 100.0
+            if q_last.total_assets > 0
+            else 0.0
+        )
+        good_debt_ratio = (_safe_div(good_debt, q_last.total_assets) or 0.0) * 100.0
+
+        inv_series = [q.inventory for q in last8]
+        dio_series = [((q.inventory / (q.cogs * 4.0)) * 365.0) if q.cogs > 0 else 0.0 for q in last8]
+        avg_inv_4q = mean([q.inventory for q in last4])
+        dio_ttm = ((avg_inv_4q / cogs_ttm) * 365.0) if cogs_ttm > 0 else 0.0
+
+        low_inv_industry = (q_last.inventory / q_last.total_assets < 0.01) if q_last.total_assets > 0 else True
+        if low_inv_industry or company.is_financial:
+            inv_warning = False
+        else:
+            inv_mean = mean(inv_series) or 1.0
+            dio_mean = mean(dio_series) or 1.0
+            inv_slope_rel = _ols_slope(inv_series) / inv_mean
+            dio_slope_rel = _ols_slope(dio_series) / dio_mean
+            inv_rising = inv_slope_rel > 0.025 and mean(inv_series[4:]) > mean(inv_series[:4]) * 1.10
+            dio_rising = dio_slope_rel > 0.02 and mean(dio_series[4:]) > mean(dio_series[:4]) * 1.08
+            inv_warning = inv_rising and dio_rising
+
+        debt_pass = adj_debt_ratio < 50.0
+        inv_pass = not inv_warning
+        cat3_pass = None if company.is_financial else (debt_pass and inv_pass)
+        cat3_obj = {
             "pass": cat3_pass,
             "total_debt_ratio_pct": _round(total_debt_ratio, 1),
             "adj_debt_ratio_pct": _round(adj_debt_ratio, 1),
@@ -655,8 +523,29 @@ def compute_stock_metrics(
             "low_inv_industry": low_inv_industry,
             "inv_warning": inv_warning,
             "inv_pass": inv_pass,
-        },
-        "cat4": {
+        }
+
+        # Category 4: Short-Term Solvency
+        current_ratio = (_safe_div(q_last.current_assets, q_last.current_liabilities) or 0.0) * 100.0
+        current_ratio_pass = current_ratio > 105.0
+
+        short_term_debt = (
+            q_last.short_term_borrowings
+            + q_last.short_term_notes_payable
+            + q_last.current_portion_long_term_debt
+        )
+        liquid_cash_ar = q_last.cash_and_equivalents + q_last.accounts_receivable
+        if short_term_debt <= 0:
+            short_debt_coverage = None
+            short_debt_pass = True
+            no_short_debt = True
+        else:
+            short_debt_coverage = (liquid_cash_ar / short_term_debt) * 100.0
+            short_debt_pass = short_debt_coverage > 100.0
+            no_short_debt = False
+
+        cat4_pass = None if company.is_financial else (current_ratio_pass and short_debt_pass)
+        cat4_obj = {
             "pass": cat4_pass,
             "current_ratio_pct": _round(current_ratio, 1),
             "current_ratio_pass": current_ratio_pass,
@@ -665,20 +554,117 @@ def compute_stock_metrics(
             "short_debt_m": _round(short_term_debt / 1000.0, 1),
             "liquid_cash_ar_m": _round(liquid_cash_ar / 1000.0, 1),
             "short_debt_pass": short_debt_pass,
-        },
-        "cat5": {
+        }
+
+        # Category 5: Recent 4Q EPS Positive & Consecutive YoY Growth
+        eps_4q_details = []
+        all_eps_pos = True
+        all_eps_yoy_pos = True
+        for idx in range(4, 8):
+            cur_q = last8[idx]
+            prev_q = last8[idx - 4]
+            is_pos = cur_q.eps > 0
+            is_yoy_up = cur_q.eps > prev_q.eps
+            yoy_pct = ((cur_q.eps - prev_q.eps) / abs(prev_q.eps) * 100.0) if prev_q.eps != 0 else None
+            all_eps_pos = all_eps_pos and is_pos
+            all_eps_yoy_pos = all_eps_yoy_pos and is_yoy_up
+            eps_4q_details.append(
+                {
+                    "quarter": cur_q.quarter,
+                    "eps": _round(cur_q.eps, 2),
+                    "prev_year_eps": _round(prev_q.eps, 2),
+                    "yoy_pct": _round(yoy_pct, 1),
+                    "pass": is_pos and is_yoy_up,
+                }
+            )
+        eps_ttm = sum(q.eps for q in last4)
+        cat5_pass = all_eps_pos and all_eps_yoy_pos
+        cat5_obj = {
             "pass": cat5_pass,
             "eps_ttm": _round(eps_ttm, 2),
             "latest_q_eps": _round(q_last.eps, 2),
             "latest_q_yoy_pct": eps_4q_details[-1]["yoy_pct"],
             "quarters": eps_4q_details,
-        },
-        "cat6": {
-            "pass": cat6_pass,
-            "per": _round(per, 2),
-            "pbr": _round(pbr, 2),
-        },
-        "cat7": {
+        }
+
+        trend_8q: Optional[Dict[str, Any]] = {
+            "quarters": [q.quarter for q in last8],
+            "ar_rev_pct": [_round(v * 100, 1) for v in ar_rev_series],
+            "inventory_m": [_round(v / 1000.0, 1) for v in inv_series],
+            "dio": [_round(v, 1) for v in dio_series],
+            "eps": [_round(q.eps, 2) for q in last8],
+            "dupont": dupont_8q,
+        }
+    else:
+        latest_quarter = qs[-1].quarter if qs else ""
+        cat1_pass = cat2_pass = cat3_pass = cat4_pass = cat5_pass = None
+        cat1_obj = {
+            "pass": None, "sub_pass": None, "ocf_ttm_m": None, "icf_ttm_m": None,
+            "fcf_fin_ttm_m": None, "capex_ttm_m": None, "div_inv_ttm_m": None,
+            "adj_fcf_ttm_m": None, "net_income_ttm_m": None, "ocf_to_ni": None,
+            "ocf_to_ni_pass": None, "fcf_to_ni_pct": None, "fcf_to_ni_pass": None,
+            "cf_structure_pass": None, "ar_rev_latest_pct": None,
+            "ar_trend_warning": None, "ar_trend_pass": None,
+        }
+        cat2_obj = {
+            "pass": None, "roe_pct": None, "net_margin_pct": None,
+            "asset_turnover": None, "leverage": None, "driver": "財報待同步",
+        }
+        cat3_obj = {
+            "pass": None, "total_debt_ratio_pct": None, "adj_debt_ratio_pct": None,
+            "good_debt_ratio_pct": None, "contract_liab_m": None, "accounts_payable_m": None,
+            "debt_pass": None, "inventory_m": None, "dio": None,
+            "low_inv_industry": None, "inv_warning": None, "inv_pass": None,
+        }
+        cat4_obj = {
+            "pass": None, "current_ratio_pct": None, "current_ratio_pass": None,
+            "short_debt_coverage_pct": None, "no_short_debt": False, "short_debt_m": None,
+            "liquid_cash_ar_m": None, "short_debt_pass": None,
+        }
+        cat5_obj = {
+            "pass": None, "eps_ttm": None, "latest_q_eps": None,
+            "latest_q_yoy_pct": None, "quarters": [],
+        }
+        trend_8q = None
+
+    # ============================================================
+    # Category 6: Valuation (PER / PBR — available from TWSE BWIBBU_ALL!)
+    # ============================================================
+    per = latest_bar.per if latest_bar else None
+    if per is None and latest_bar and eps_ttm is not None and eps_ttm > 0:
+        per = latest_bar.close / eps_ttm
+    pbr = latest_bar.pbr if latest_bar else None
+    if per is not None or pbr is not None:
+        cat6_pass: Optional[bool] = (per is not None and 0 < per <= 18.0) and (pbr is not None and 0 < pbr <= 2.0)
+    else:
+        cat6_pass = None
+
+    # ============================================================
+    # Categories 7 & 8: Technical & 12 Volume-Price Patterns (>= 130D)
+    # ============================================================
+    if has_tech:
+        closes = [b.close for b in bs]
+        vols = [float(b.volume) for b in bs]
+
+        vol_ma20 = mean(vols[-20:])
+        vol_ma60 = mean(vols[-60:])
+        vol_ma120 = mean(vols[-120:])
+        vol_ma20_6m_ago = mean(vols[-140:-120]) if len(vols) >= 140 else mean(vols[-120:-100])
+        vol_6m_growth = ((vol_ma20 - vol_ma20_6m_ago) / vol_ma20_6m_ago) if vol_ma20_6m_ago > 0 else 0.0
+        max_day_spike = (max(vols[-20:]) / vol_ma20) if vol_ma20 > 0 else 0.0
+        vol_uptrend_pass = (
+            (vol_ma20 > vol_ma60 > vol_ma120)
+            and (0.20 <= vol_6m_growth <= 2.00)
+            and (max_day_spike < 4.5)
+        )
+
+        dif_series, sig_series, osc_series = compute_macd(closes, 12, 26, 9)
+        dif_latest = dif_series[-1]
+        sig_latest = sig_series[-1]
+        osc_latest = osc_series[-1]
+        macd_above_zero_pass = dif_latest > 0 and sig_latest > 0
+        cat7_pass: Optional[bool] = vol_uptrend_pass and macd_above_zero_pass
+        cat7_obj = {
             "pass": cat7_pass,
             "vol_ma20_lots": _round(vol_ma20 / 1000.0, 1),
             "vol_ma60_lots": _round(vol_ma60 / 1000.0, 1),
@@ -689,7 +675,103 @@ def compute_stock_metrics(
             "signal": _round(sig_latest, 3),
             "osc": _round(osc_latest, 3),
             "macd_above_zero_pass": macd_above_zero_pass,
+        }
+
+        vp = evaluate_volume_price_patterns(bs)
+        cat8_pass: Optional[bool] = vp["bullish_pass"]
+
+        ma60_all = _sma_series(closes, 60)
+        ma120_all = _sma_series(closes, 120)
+        vma20_all = _sma_series(vols, 20)
+        vma60_all = _sma_series(vols, 60)
+        chart_slice = 120
+        daily_chart = []
+        start_c = len(bs) - chart_slice
+        for i in range(start_c, len(bs)):
+            b = bs[i]
+            daily_chart.append(
+                [
+                    b.date,
+                    _round(b.open, 2),
+                    _round(b.high, 2),
+                    _round(b.low, 2),
+                    _round(b.close, 2),
+                    int(b.volume // 1000),
+                    _round(ma60_all[i], 2),
+                    _round(ma120_all[i], 2),
+                    _round((vma20_all[i] or 0) / 1000.0, 1) if vma20_all[i] is not None else None,
+                    _round((vma60_all[i] or 0) / 1000.0, 1) if vma60_all[i] is not None else None,
+                    _round(dif_series[i], 3),
+                    _round(sig_series[i], 3),
+                    _round(osc_series[i], 3),
+                ]
+            )
+    else:
+        cat7_pass = None
+        cat8_pass = None
+        cat7_obj = {
+            "pass": None, "vol_ma20_lots": None, "vol_ma60_lots": None,
+            "vol_ma120_lots": None, "vol_6m_growth_pct": None, "vol_uptrend_pass": None,
+            "dif": None, "signal": None, "osc": None, "macd_above_zero_pass": None,
+        }
+        vp = {
+            "tags": [],
+            "bullish_pass": None,
+            "price_pctile_240": None,
+            "vol_pctile_240": None,
+            "price_7d_ret": None,
+            "vol_change_ratio": None,
+            "signal_markers": [],
+        }
+        daily_chart = []
+
+    # ============================================================
+    # Composite Pass Score (out of evaluated applicable categories)
+    # ============================================================
+    cat_flags = {
+        "cat1": cat1_pass,
+        "cat2": cat2_pass,
+        "cat3": cat3_pass,
+        "cat4": cat4_pass,
+        "cat5": cat5_pass,
+        "cat6": cat6_pass,
+        "cat7": cat7_pass,
+        "cat8": cat8_pass,
+    }
+    applicable = [v for v in cat_flags.values() if v is not None]
+    score = sum(1 for v in applicable if v is True)
+    max_score = len(applicable)
+
+    return {
+        "stock_id": company.stock_id,
+        "name": company.name,
+        "industry_code": company.industry_code,
+        "industry_name": company.industry_name,
+        "is_financial": company.is_financial,
+        "is_holding": company.is_holding,
+        "sync_status": sync_status,
+        "has_fin": has_fin,
+        "has_tech": has_tech,
+        "latest_quarter": latest_quarter,
+        "trade_date": trade_date,
+        "close": _round(close_val, 2),
+        "change": _round(change, 2),
+        "change_pct": _round(change_pct, 2),
+        "volume_lots": volume_lots,
+        "score": score,
+        "max_score": max_score,
+        "cat_pass": cat_flags,
+        "cat1": cat1_obj,
+        "cat2": cat2_obj,
+        "cat3": cat3_obj,
+        "cat4": cat4_obj,
+        "cat5": cat5_obj,
+        "cat6": {
+            "pass": cat6_pass,
+            "per": _round(per, 2),
+            "pbr": _round(pbr, 2),
         },
+        "cat7": cat7_obj,
         "cat8": vp,
         "trend_8q": trend_8q,
         "daily_chart": daily_chart,

@@ -68,6 +68,38 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const chartCache = new Map();
+
+  async function ensureChartData(stock) {
+    if (!stock) return { daily_chart: [], trend_8q: null };
+    if ((stock.daily_chart && stock.daily_chart.length) || stock.trend_8q) {
+      return { daily_chart: stock.daily_chart || [], trend_8q: stock.trend_8q || null };
+    }
+    if (chartCache.has(stock.stock_id)) {
+      const cached = chartCache.get(stock.stock_id);
+      stock.daily_chart = cached.daily_chart;
+      stock.trend_8q = cached.trend_8q;
+      return cached;
+    }
+    if (stock.has_chart === false) {
+      return { daily_chart: [], trend_8q: null };
+    }
+    try {
+      const resp = await fetch(`./data/charts/${encodeURIComponent(stock.stock_id)}.json`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const normalized = {
+        daily_chart: Array.isArray(data.daily_chart) ? data.daily_chart : [],
+        trend_8q: data.trend_8q || null,
+      };
+      chartCache.set(stock.stock_id, normalized);
+      stock.daily_chart = normalized.daily_chart;
+      stock.trend_8q = normalized.trend_8q;
+      return normalized;
+    } catch (_) {
+      return { daily_chart: [], trend_8q: null };
+    }
+  }
 
   function fmtNum(v, digits = 2, suffix = "") {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -146,7 +178,7 @@
       if (f.maxPbr !== null && (s.cat6.pbr === null || s.cat6.pbr <= 0 || s.cat6.pbr > f.maxPbr)) return false;
       if (f.minRoe !== null && (s.cat2.roe_pct === null || s.cat2.roe_pct < f.minRoe)) return false;
       if (f.maxLeverage !== null && (s.cat2.leverage === null || s.cat2.leverage > f.maxLeverage)) return false;
-      if (f.maxAdjDebt !== null && !s.is_financial && s.cat3.adj_debt_ratio_pct > f.maxAdjDebt) return false;
+      if (f.maxAdjDebt !== null && !s.is_financial && (s.cat3.adj_debt_ratio_pct === null || s.cat3.adj_debt_ratio_pct > f.maxAdjDebt)) return false;
       if (f.minScore !== null && s.score < f.minScore) return false;
 
       return true;
@@ -158,7 +190,12 @@
       case "stock_id": return s.stock_id;
       case "close": return s.close ?? -Infinity;
       case "change_pct": return s.change_pct ?? -Infinity;
-      case "score_ratio": return s.score / Math.max(1, s.max_score) + s.score * 0.001;
+      case "score_ratio": {
+        const st = s.sync_status || "full";
+        const rank = st === "full" ? 3 : st === "partial" ? 2 : st === "quote_only" ? 1 : 0;
+        const ratio = s.max_score > 0 ? s.score / s.max_score : -1;
+        return rank * 10 + ratio + s.score * 0.001;
+      }
       case "ocf_to_ni": return s.is_financial ? -999 : (s.cat1.ocf_to_ni ?? -999);
       case "fcf_to_ni_pct": return s.is_financial ? -999 : (s.cat1.fcf_to_ni_pct ?? -999);
       case "adj_fcf": return s.is_financial ? -999999 : (s.cat1.adj_fcf_ttm_m ?? -999999);
@@ -280,12 +317,24 @@
   function renderCell(s, colKey, tab) {
     const isFin = s.is_financial;
     const isWide = tab === "wide";
+    const hasFin = s.has_fin !== false;
+    const hasTech = s.has_tech !== false;
+    const syncStatus = s.sync_status || "full";
+    const pendingBadge = `<span class="dot-badge na">待同步</span>`;
+    const pendingDash = `<span class="val-muted">—</span>`;
+
     switch (colKey) {
       case "_star": {
         const starred = state.watchlist.has(s.stock_id);
         return `<button type="button" class="star-btn ${starred ? "starred" : ""}" data-star="${s.stock_id}" title="加入或取消自選股">★</button>`;
       }
-      case "stock_id":
+      case "stock_id": {
+        let syncTag = "";
+        if (syncStatus === "quote_only" || syncStatus === "listed_only") {
+          syncTag = `<span class="mini-tag sync" title="已完成證交所報價與估值，季報與日K正由每日排程自動回補">待補財報</span>`;
+        } else if (syncStatus === "partial") {
+          syncTag = `<span class="mini-tag sync" title="部分指標尚在排程回補中">${hasFin ? "待補日K" : "待補財報"}</span>`;
+        }
         return `
           <div class="stock-cell">
             <div class="stock-top">
@@ -296,11 +345,21 @@
               <span>${escapeHtml(s.industry_name)}</span>
               ${s.is_holding ? `<span class="mini-tag hold">控股</span>` : ""}
               ${isFin ? `<span class="mini-tag fin">金融不適用</span>` : ""}
+              ${syncTag}
             </div>
           </div>`;
+      }
       case "close": {
-        const cls = s.change_pct > 0 ? "tw-up" : s.change_pct < 0 ? "tw-down" : "tw-flat";
-        const sign = s.change_pct > 0 ? "+" : "";
+        if (s.close === null || s.close === undefined) {
+          return `
+            <div class="price-cell">
+              <span class="price-main val-muted">—</span>
+              <span class="price-chg tw-flat">—</span>
+            </div>`;
+        }
+        const chg = s.change_pct ?? 0;
+        const cls = chg > 0 ? "tw-up" : chg < 0 ? "tw-down" : "tw-flat";
+        const sign = chg > 0 ? "+" : "";
         return `
           <div class="price-cell">
             <span class="price-main">${fmtNum(s.close, 2)}</span>
@@ -308,83 +367,109 @@
           </div>`;
       }
       case "score_ratio": {
+        if (!s.max_score) {
+          return `<span class="dot-badge na" title="尚待每日排程回補財報與日K">待同步</span>`;
+        }
+        if (syncStatus !== "full") {
+          return `<span class="dot-badge na" title="目前已完成 ${s.max_score} 項指標評估（達標 ${s.score}/${s.max_score}），其餘隨每日排程自動補齊">${s.score}/${s.max_score} 部分</span>`;
+        }
         const ratio = s.score / Math.max(1, s.max_score);
         const tier = ratio >= 0.85 ? "high" : ratio >= 0.55 ? "mid" : "low";
         return `<span class="score-pill ${tier}" title="適用項目中達標 ${s.score}/${s.max_score} 項">${s.score}/${s.max_score}</span>`;
       }
       case "ocf_to_ni":
         if (isFin) return `<span class="dot-badge na">N/A</span>`;
+        if (!hasFin) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return `${badgeHtml(s.cat1.pass, `${s.cat1.sub_pass}/4`, `${s.cat1.sub_pass}/4`)} <span class="val-muted" style="margin-left:3px;">${fmtNum(s.cat1.ocf_to_ni, 2)}x</span>`;
         }
         return `<span class="${s.cat1.ocf_to_ni_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat1.ocf_to_ni, 2, "x")}</span>`;
       case "fcf_to_ni_pct":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         return `<span class="${s.cat1.fcf_to_ni_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat1.fcf_to_ni_pct, 1, "%")}</span>`;
       case "adj_fcf":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin || s.cat1.adj_fcf_ttm_m === null) return pendingDash;
         return `<span class="${s.cat1.adj_fcf_ttm_m > 0 ? "val-pass" : "val-warn"}">${Number(s.cat1.adj_fcf_ttm_m).toLocaleString()}</span>`;
       case "_div_inv":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin || s.cat1.div_inv_ttm_m === null) return pendingDash;
         return s.cat1.div_inv_ttm_m > 0
           ? `<span class="val-pass">+${Number(s.cat1.div_inv_ttm_m).toLocaleString()}</span>`
           : `<span class="val-muted">0</span>`;
       case "_cf_struct":
         if (isFin) return `<span class="dot-badge na">N/A</span>`;
+        if (!hasFin) return pendingBadge;
         return badgeHtml(s.cat1.cf_structure_pass, "營+投-籌-", "結構待查");
       case "ar_rev":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         return `<span class="${s.cat1.ar_trend_warning ? "val-warn" : "val-pass"}">${fmtNum(s.cat1.ar_rev_latest_pct, 1, "%")} ${s.cat1.ar_trend_warning ? "↑警" : "穩"}</span>`;
       case "roe_pct":
+        if (!hasFin) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return `<span class="${s.cat2.pass ? "val-pass" : "val-caution"}">${fmtNum(s.cat2.roe_pct, 1, "%")}</span> <span class="val-muted" style="font-size:11px;">(${fmtNum(s.cat2.leverage, 1)}x)</span>`;
         }
         return `<span class="${s.cat2.roe_pct >= 10 ? "val-pass" : "val-muted"}">${fmtNum(s.cat2.roe_pct, 2, "%")}</span>`;
       case "net_margin_pct":
+        if (!hasFin) return pendingDash;
         return `${fmtNum(s.cat2.net_margin_pct, 1, "%")}`;
       case "asset_turnover":
+        if (!hasFin) return pendingDash;
         return `${fmtNum(s.cat2.asset_turnover, 2, "x")}`;
       case "leverage":
+        if (!hasFin) return pendingDash;
         return `<span class="${!isFin && s.cat2.leverage >= 2.5 ? "val-warn" : ""}">${fmtNum(s.cat2.leverage, 2, "x")}</span>`;
       case "_driver":
+        if (!hasFin) return pendingBadge;
         return `<span class="dot-badge ${!isFin && s.cat2.leverage >= 2.5 ? "warn" : "pass"}">${escapeHtml(s.cat2.driver)}</span>`;
       case "total_debt":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         return `${fmtNum(s.cat3.total_debt_ratio_pct, 1, "%")}`;
       case "adj_debt":
         if (isFin) return `<span class="dot-badge na">N/A</span>`;
+        if (!hasFin) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return `${badgeHtml(s.cat3.pass, "無雷", s.cat3.inv_warning ? "存貨警" : "負債高")} <span class="val-muted" style="margin-left:3px;">${fmtNum(s.cat3.adj_debt_ratio_pct, 0, "%")}</span>`;
         }
         return `<span class="${s.cat3.debt_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat3.adj_debt_ratio_pct, 1, "%")}</span>`;
       case "_good_debt":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         return `<span class="val-pass">${fmtNum(s.cat3.good_debt_ratio_pct, 1, "%")}</span>`;
       case "dio":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         if (s.cat3.low_inv_industry) return `<span class="val-muted">低存貨業</span>`;
         return `<span class="${s.cat3.inv_warning ? "val-warn" : ""}">${fmtNum(s.cat3.dio, 0, "天")} ${s.cat3.inv_warning ? "↑警" : ""}</span>`;
       case "current_ratio":
         if (isFin) return `<span class="dot-badge na">N/A</span>`;
+        if (!hasFin) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return badgeHtml(s.cat4.pass, `流${fmtNum(s.cat4.current_ratio_pct, 0)}%`, `流${fmtNum(s.cat4.current_ratio_pct, 0)}%`);
         }
         return `<span class="${s.cat4.current_ratio_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat4.current_ratio_pct, 1, "%")}</span>`;
       case "short_debt_cov":
         if (isFin) return `<span class="val-muted">N/A</span>`;
+        if (!hasFin) return pendingDash;
         if (s.cat4.no_short_debt) return `<span class="val-pass">無短債</span>`;
         return `<span class="${s.cat4.short_debt_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat4.short_debt_coverage_pct, 0, "%")}</span>`;
       case "eps_ttm":
+        if (!hasFin) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return `${badgeHtml(s.cat5.pass, "連4季↑", "未連增")} <span class="val-muted" style="margin-left:3px;">${fmtNum(s.cat5.eps_ttm, 1)}</span>`;
         }
         return `<span class="${s.cat5.eps_ttm > 0 ? "val-pass" : "val-warn"}">${fmtNum(s.cat5.eps_ttm, 2)}</span>`;
       case "latest_yoy": {
+        if (!hasFin) return pendingDash;
         const y = s.cat5.latest_q_yoy_pct;
         if (y === null || y === undefined) return "—";
         return `<span class="${y > 0 ? "val-pass" : "val-warn"}">${y > 0 ? "+" : ""}${fmtNum(y, 1, "%")}</span>`;
       }
       case "_eps_4q":
+        if (!hasFin) return pendingBadge;
         return badgeHtml(s.cat5.pass, "連4季YoY+", "未達標");
       case "per":
         if (tab === "overview") {
@@ -394,10 +479,13 @@
       case "pbr":
         return `<span class="${s.cat6.pbr && s.cat6.pbr <= 2 ? "val-pass" : ""}">${fmtNum(s.cat6.pbr, 2)}</span>`;
       case "vol_6m":
+        if (!hasTech) return pendingDash;
         return `<span class="${s.cat7.vol_uptrend_pass ? "val-pass" : "val-muted"}">${s.cat7.vol_6m_growth_pct > 0 ? "+" : ""}${fmtNum(s.cat7.vol_6m_growth_pct, 1, "%")}</span>`;
       case "_vol_ma":
+        if (!hasTech) return pendingBadge;
         return badgeHtml(s.cat7.vol_uptrend_pass, "緩步放大", "未達標");
       case "dif":
+        if (!hasTech) return (tab === "overview" || isWide) ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return badgeHtml(s.cat7.pass, "量增+多", s.cat7.macd_above_zero_pass ? "MACD上" : "未達標");
         }
@@ -406,11 +494,13 @@
         }
         return `<span class="${s.cat7.macd_above_zero_pass ? "val-pass" : "val-warn"}">${fmtNum(s.cat7.dif, 2)} / ${fmtNum(s.cat7.signal, 2)}</span>`;
       case "price_pctile":
+        if (!hasTech) return tab === "overview" ? pendingBadge : pendingDash;
         if (tab === "overview") {
           return vpTagsHtml(s.cat8.tags, 2);
         }
         return `${fmtNum(s.cat8.price_pctile_240, 0, "%")}`;
       case "_vp_tags":
+        if (!hasTech) return pendingBadge;
         return vpTagsHtml(s.cat8.tags, 3);
       default:
         return "—";
@@ -431,12 +521,14 @@
     const filtered = sortStocks(getFilteredStocks());
     const cols = getColumnsForTab(state.activeTab);
 
-    // Inline stats
-    const fullScoreCount = filtered.filter((s) => s.score === s.max_score).length;
+    // Inline stats (average only over stocks that have valid metrics)
+    const fullSyncedCount = filtered.filter((s) => (s.sync_status || "full") === "full").length;
+    const fullScoreCount = filtered.filter((s) => (s.sync_status || "full") === "full" && s.max_score > 0 && s.score === s.max_score).length;
     const finCount = filtered.filter((s) => s.is_financial).length;
-    const avgRoe = filtered.length
-      ? filtered.reduce((acc, s) => acc + (s.cat2.roe_pct || 0), 0) / filtered.length
-      : 0;
+    const validRoes = filtered.filter((s) => s.cat2.roe_pct !== null && s.cat2.roe_pct !== undefined);
+    const avgRoe = validRoes.length
+      ? validRoes.reduce((acc, s) => acc + s.cat2.roe_pct, 0) / validRoes.length
+      : null;
     const validPers = filtered.filter((s) => s.cat6.per && s.cat6.per > 0 && s.cat6.per < 150);
     const avgPer = validPers.length
       ? validPers.reduce((acc, s) => acc + s.cat6.per, 0) / validPers.length
@@ -444,8 +536,9 @@
 
     $("statsInline").innerHTML =
       `<span>符合 <strong>${filtered.length}</strong> / ${state.stocks.length} 家</span>` +
+      `<span>完整8項 <strong>${fullSyncedCount}</strong> 家</span>` +
       `<span>滿分達標 <strong>${fullScoreCount}</strong> 家</span>` +
-      `<span>平均 ROE <strong>${avgRoe.toFixed(1)}%</strong></span>` +
+      `<span>平均 ROE <strong>${avgRoe !== null ? avgRoe.toFixed(1) + "%" : "—"}</strong></span>` +
       `<span>平均 PER <strong>${avgPer ? avgPer.toFixed(1) : "—"}</strong></span>` +
       (finCount ? `<span>含金融業 <strong>${finCount}</strong> 家</span>` : "");
 
@@ -467,7 +560,7 @@
       const q = state.filters.search.trim();
       const m = q.match(/\d{4}/);
       if (m) {
-        $("emptyStateTitle").textContent = `本地快照尚未收錄股號「${m[0]}」（執行每日排程 --mode live 可同步全市場約 1,000 家）。可直接前往線上來源查看：`;
+        $("emptyStateTitle").textContent = `查無符合條件之股號「${m[0]}」（可能非上市公司或被上方條件過濾）。也可直接前往線上來源查看：`;
         $("emptyExtLinks").innerHTML = buildExtLinksHtml(m[0]);
         $("emptyExtLinks").hidden = false;
       } else {
@@ -529,12 +622,25 @@
     $("drawerFinBadge").hidden = !s.is_financial;
     $("drawerPrice").textContent = fmtNum(s.close, 2);
 
-    const chgSign = s.change > 0 ? "+" : "";
     const chgEl = $("drawerChange");
-    chgEl.textContent = `${chgSign}${fmtNum(s.change, 2)} (${chgSign}${fmtNum(s.change_pct, 2)}%)`;
-    chgEl.className = "drawer-change " + (s.change > 0 ? "tw-up" : s.change < 0 ? "tw-down" : "tw-flat");
+    if (s.change === null || s.change === undefined) {
+      chgEl.textContent = "—";
+      chgEl.className = "drawer-change tw-flat";
+    } else {
+      const chgSign = s.change > 0 ? "+" : "";
+      chgEl.textContent = `${chgSign}${fmtNum(s.change, 2)} (${chgSign}${fmtNum(s.change_pct, 2)}%)`;
+      chgEl.className = "drawer-change " + (s.change > 0 ? "tw-up" : s.change < 0 ? "tw-down" : "tw-flat");
+    }
 
-    $("drawerScore").textContent = `體檢達標 ${s.score} / ${s.max_score} 項`;
+    const syncStatus = s.sync_status || "full";
+    if (!s.max_score) {
+      $("drawerScore").textContent = "財報／日K排程同步中";
+    } else if (syncStatus !== "full") {
+      $("drawerScore").textContent = `部分評估 ${s.score} / ${s.max_score} 項（其餘同步中）`;
+    } else {
+      $("drawerScore").textContent = `體檢達標 ${s.score} / ${s.max_score} 項`;
+    }
+
     $("drawerExtLinks").innerHTML = buildExtLinksHtml(s.stock_id);
     updateDrawerStar();
 
@@ -561,7 +667,7 @@
     renderTable();
   }
 
-  function switchDrawerTab(dtab, stockObj) {
+  async function switchDrawerTab(dtab, stockObj) {
     state.drawerTab = dtab;
     const s = stockObj || state.stocks.find((x) => x.stock_id === state.selectedStockId);
     document.querySelectorAll(".drawer-tab").forEach((el) => {
@@ -572,15 +678,23 @@
     $("drawerPanelTrends").hidden = dtab !== "trends";
 
     if (!s) return;
-    if (dtab === "kline") {
-      requestAnimationFrame(() => renderDrawerKline(s));
-    } else if (dtab === "trends") {
-      requestAnimationFrame(() => renderDrawerTrends(s));
+    if (dtab === "kline" || dtab === "trends") {
+      await ensureChartData(s);
+      if (state.selectedStockId !== s.stock_id || state.drawerTab !== dtab) return;
+      if (dtab === "kline") {
+        requestAnimationFrame(() => renderDrawerKline(s));
+      } else {
+        requestAnimationFrame(() => renderDrawerTrends(s));
+      }
     }
   }
 
   function renderDrawerChecklist(s) {
     const finNote = `<p class="check-note">金融保險業（金控／銀行／壽險）之現金流與資產負債結構與一般產業不同，此大項標示為不適用（N/A），不納入扣分。</p>`;
+    const pendingFinNote = `<p class="check-note">此公司之近 8 季財報尚待每日盤後排程自動回補，目前先顯示證交所收盤報價與 PER／PBR 估值；您也可先點上方連結前往 FinLab、Goodinfo 或玩股網即時查閱。</p>`;
+    const pendingTechNote = `<p class="check-note">此公司之近一年日 K 歷史尚待每日盤後排程自動回補，完成後將自動計算 20/60/120 日均量、MACD 與 12 種量價訊號。</p>`;
+    const hasFin = s.has_fin !== false;
+    const hasTech = s.has_tech !== false;
     const c1 = s.cat1, c2 = s.cat2, c3 = s.cat3, c4 = s.cat4, c5 = s.cat5, c6 = s.cat6, c7 = s.cat7, c8 = s.cat8;
 
     $("drawerPanelChecklist").innerHTML = `
@@ -588,9 +702,9 @@
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">一、現金流量表體質（近四季 TTM＋近 8 季應收趨勢）</span>
-            ${badgeHtml(c1.pass, `達標 (${c1.sub_pass}/4)`, `待檢視 (${c1.sub_pass}/4)`)}
+            ${s.is_financial ? `<span class="dot-badge na">N/A</span>` : !hasFin ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c1.pass, `達標 (${c1.sub_pass}/4)`, `待檢視 (${c1.sub_pass}/4)`)}
           </div>
-          ${s.is_financial ? finNote : `
+          ${s.is_financial ? finNote : !hasFin ? pendingFinNote : `
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">營業現金流 / 淨利 (>1)</span><span class="kv-val ${c1.ocf_to_ni_pass ? "val-pass" : "val-warn"}">${fmtNum(c1.ocf_to_ni, 2, " 倍")}</span></div>
             <div class="kv-item"><span class="kv-label">調整後自現 / 淨利 (≥50%)</span><span class="kv-val ${c1.fcf_to_ni_pass ? "val-pass" : "val-warn"}">${fmtNum(c1.fcf_to_ni_pct, 1, "%")}</span></div>
@@ -605,22 +719,23 @@
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">二、杜邦分析 ROE（近四季 TTM）</span>
-            ${badgeHtml(c2.pass, escapeHtml(c2.driver), escapeHtml(c2.driver))}
+            ${!hasFin ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c2.pass, escapeHtml(c2.driver), escapeHtml(c2.driver))}
           </div>
+          ${!hasFin ? pendingFinNote : `
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">ROE 淨資產回報率</span><span class="kv-val">${fmtNum(c2.roe_pct, 2, "%")}</span></div>
             <div class="kv-item"><span class="kv-label">稅後淨利率（護城河）</span><span class="kv-val">${fmtNum(c2.net_margin_pct, 2, "%")}</span></div>
             <div class="kv-item"><span class="kv-label">總資產週轉率（效率）</span><span class="kv-val">${fmtNum(c2.asset_turnover, 2, " 倍")}</span></div>
             <div class="kv-item"><span class="kv-label">權益乘數（槓桿率）</span><span class="kv-val ${!s.is_financial && c2.leverage >= 2.5 ? "val-warn" : "val-pass"}">${fmtNum(c2.leverage, 2, " 倍")}</span></div>
-          </div>
+          </div>`}
         </div>
 
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">三、資產負債表防雷（好負債與存貨 8 季趨勢）</span>
-            ${badgeHtml(c3.pass, "無異常警示", "需留意風險")}
+            ${s.is_financial ? `<span class="dot-badge na">N/A</span>` : !hasFin ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c3.pass, "無異常警示", "需留意風險")}
           </div>
-          ${s.is_financial ? finNote : `
+          ${s.is_financial ? finNote : !hasFin ? pendingFinNote : `
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">總負債 / 資產比</span><span class="kv-val">${fmtNum(c3.total_debt_ratio_pct, 1, "%")}</span></div>
             <div class="kv-item"><span class="kv-label">扣除好負債調整比</span><span class="kv-val ${c3.debt_pass ? "val-pass" : "val-warn"}">${fmtNum(c3.adj_debt_ratio_pct, 1, "%")}</span></div>
@@ -633,9 +748,9 @@
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">四、短期償債安全門檻</span>
-            ${badgeHtml(c4.pass, "短期無虞", "償債偏緊")}
+            ${s.is_financial ? `<span class="dot-badge na">N/A</span>` : !hasFin ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c4.pass, "短期無虞", "償債偏緊")}
           </div>
-          ${s.is_financial ? finNote : `
+          ${s.is_financial ? finNote : !hasFin ? pendingFinNote : `
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">流動比率 (>105%)</span><span class="kv-val ${c4.current_ratio_pass ? "val-pass" : "val-warn"}">${fmtNum(c4.current_ratio_pct, 1, "%")}</span></div>
             <div class="kv-item"><span class="kv-label">有息短債還債比 (>100%)</span><span class="kv-val ${c4.short_debt_pass ? "val-pass" : "val-warn"}">${c4.no_short_debt ? "無短期有息負債 (通過)" : fmtNum(c4.short_debt_coverage_pct, 1, "%")}</span></div>
@@ -647,8 +762,9 @@
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">五、近四季 EPS 為正且連續 YoY 成長</span>
-            ${badgeHtml(c5.pass, "連 4 季正成長", "未連續正成長")}
+            ${!hasFin ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c5.pass, "連 4 季正成長", "未連續正成長")}
           </div>
+          ${!hasFin ? pendingFinNote : `
           <div class="check-kv-grid">
             ${c5.quarters
               .map(
@@ -656,13 +772,13 @@
                   `<div class="kv-item"><span class="kv-label">${q.quarter} (去年同期 ${q.prev_year_eps})</span><span class="kv-val ${q.pass ? "val-pass" : "val-warn"}">${q.eps} 元 (${q.yoy_pct > 0 ? "+" : ""}${q.yoy_pct ?? "—"}%)</span></div>`
               )
               .join("")}
-          </div>
+          </div>`}
         </div>
 
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">六、估值（本益比 PER / 股價淨值比 PBR）</span>
-            ${badgeHtml(c6.pass, "估值具吸引力", "估值偏高/無獲利")}
+            ${badgeHtml(c6.pass, "估值具吸引力", "估值偏高/無獲利", "無估值資料")}
           </div>
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">本益比 PER</span><span class="kv-val">${fmtNum(c6.per, 2, " 倍")}</span></div>
@@ -673,31 +789,50 @@
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">七、技術分析（日線均量緩升＋MACD 雙線零軸上）</span>
-            ${badgeHtml(c7.pass, "雙項達標", "未全達標")}
+            ${!hasTech ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c7.pass, "雙項達標", "未全達標")}
           </div>
+          ${!hasTech ? pendingTechNote : `
           <div class="check-kv-grid">
             <div class="kv-item"><span class="kv-label">20 / 60 / 120 日均量(張)</span><span class="kv-val ${c7.vol_uptrend_pass ? "val-pass" : "val-muted"}">${c7.vol_ma20_lots} / ${c7.vol_ma60_lots} / ${c7.vol_ma120_lots}</span></div>
             <div class="kv-item"><span class="kv-label">近半年均量變化</span><span class="kv-val ${c7.vol_uptrend_pass ? "val-pass" : ""}">${c7.vol_6m_growth_pct > 0 ? "+" : ""}${fmtNum(c7.vol_6m_growth_pct, 1, "%")}</span></div>
             <div class="kv-item"><span class="kv-label">MACD DIF / Signal</span><span class="kv-val ${c7.macd_above_zero_pass ? "val-pass" : "val-warn"}">${fmtNum(c7.dif, 3)} / ${fmtNum(c7.signal, 3)}</span></div>
             <div class="kv-item"><span class="kv-label">MACD 雙線零軸上方</span><span class="kv-val ${c7.macd_above_zero_pass ? "val-pass" : "val-warn"}">${c7.macd_above_zero_pass ? "是（多頭格局）" : "否"}</span></div>
-          </div>
+          </div>`}
         </div>
 
         <div class="check-card">
           <div class="check-card-head">
             <span class="check-card-title">八、12 種量價關係偵測（近一年區間參照）</span>
-            ${badgeHtml(c8.bullish_pass, "偏多健康", "觀望／警示")}
+            ${!hasTech ? `<span class="dot-badge na">待同步</span>` : badgeHtml(c8.bullish_pass, "偏多健康", "觀望／警示")}
           </div>
+          ${!hasTech ? pendingTechNote : `
           ${vpTagsHtml(c8.tags, 6)}
           <div class="check-note">
             ${(c8.tags || []).map((t) => `<div><strong>${escapeHtml(t.label)}</strong>：${escapeHtml(t.desc)}</div>`).join("")}
             <div style="margin-top:4px;color:var(--ink-muted);">近 7 日漲跌 ${c8.price_7d_ret > 0 ? "+" : ""}${c8.price_7d_ret}% ｜ 近 5 日量能變動 ${c8.vol_change_ratio > 0 ? "+" : ""}${c8.vol_change_ratio}% ｜ 近一年價位分位 ${c8.price_pctile_240}%</div>
-          </div>
+          </div>`}
         </div>
       </div>`;
   }
 
   function renderDrawerKline(s) {
+    const hasBars = Array.isArray(s.daily_chart) && s.daily_chart.length >= 2;
+    const wrap = $("klineCanvas").parentElement;
+    if (!hasBars) {
+      $("klineLegend").innerHTML = "";
+      $("klineCanvas").hidden = true;
+      $("klineTooltip").hidden = true;
+      $("drawerVpNotes").innerHTML =
+        `<div class="chart-empty-notice">` +
+        `<strong>${escapeHtml(s.stock_id)} ${escapeHtml(s.name)}</strong> 的近一年歷史日 K 與 MACD 尚待每日排程自動回補。<br/>` +
+        `您可先點擊上方 <strong>FinLab / Goodinfo / 玩股網</strong> 連結直接查看即時 K 線圖。` +
+        `</div>`;
+      if (wrap) wrap.style.minHeight = "0";
+      return;
+    }
+
+    $("klineCanvas").hidden = false;
+    if (wrap) wrap.style.minHeight = "";
     $("klineLegend").innerHTML =
       `<span class="legend-item"><span class="legend-swatch" style="background:#d93025"></span>紅K漲 / 綠K跌</span>` +
       `<span class="legend-item"><span class="legend-swatch" style="background:#d97706"></span>60MA 季線</span>` +
@@ -717,6 +852,27 @@
 
   function renderDrawerTrends(s) {
     const t8 = s.trend_8q;
+    const panel = $("drawerPanelTrends");
+    const grid = panel.querySelector(".mini-charts-grid");
+    let notice = panel.querySelector(".chart-empty-notice");
+
+    if (!t8 || !Array.isArray(t8.quarters) || !t8.quarters.length) {
+      if (grid) grid.hidden = true;
+      if (!notice) {
+        notice = document.createElement("div");
+        notice.className = "chart-empty-notice";
+        panel.appendChild(notice);
+      }
+      notice.hidden = false;
+      notice.innerHTML =
+        `<strong>${escapeHtml(s.stock_id)} ${escapeHtml(s.name)}</strong> 的近 8 季財報趨勢圖尚待每日排程自動回補。<br/>` +
+        `您可先點擊上方 <strong>FinLab / Goodinfo / 玩股網</strong> 連結查閱歷史季報。`;
+      return;
+    }
+
+    if (notice) notice.hidden = true;
+    if (grid) grid.hidden = false;
+
     $("trendArBadge").innerHTML = s.is_financial
       ? `<span class="dot-badge na">金融業 N/A</span>`
       : badgeHtml(!s.cat1.ar_trend_warning, "趨勢平穩", "應收上升警示");
@@ -738,34 +894,45 @@
   function exportCsv() {
     const rows = sortStocks(getFilteredStocks());
     const headers = [
-      "股號", "公司名", "產業別", "金融業", "控股", "收盤價", "漲跌幅%", "達標數", "滿分數",
+      "股號", "公司名", "產業別", "同步狀態", "金融業", "控股", "收盤價", "漲跌幅%", "達標數", "滿分數",
       "營現/淨利", "調整後FCF(百萬)", "投資股利(百萬)", "自現/淨利%", "三現金流健全", "應收/營收%", "應收警示",
       "ROE%", "淨利率%", "週轉率", "槓桿率", "總負債比%", "扣除好負債比%", "存貨DIO", "存貨警示",
       "流動比率%", "短期有息還債比%", "近四季EPS", "連4季YoY成長", "PER", "PBR",
       "半年量增%", "MACD零軸上", "12種量價標籤",
     ];
     const lines = [headers.join(",")];
+    const statusLabel = { full: "完整8項", partial: "部分同步", quote_only: "僅報價估值", listed_only: "基本資料" };
     for (const s of rows) {
+      const hasFin = s.has_fin !== false;
+      const hasTech = s.has_tech !== false;
       const vpStr = (s.cat8.tags || []).map((t) => t.label).join(" | ");
       const vals = [
-        s.stock_id, s.name, s.industry_name, s.is_financial ? "是" : "否", s.is_holding ? "是" : "否",
-        s.close, s.change_pct, s.score, s.max_score,
-        s.is_financial ? "N/A" : (s.cat1.ocf_to_ni ?? ""),
-        s.is_financial ? "N/A" : s.cat1.adj_fcf_ttm_m,
-        s.is_financial ? "N/A" : s.cat1.div_inv_ttm_m,
-        s.is_financial ? "N/A" : (s.cat1.fcf_to_ni_pct ?? ""),
-        s.is_financial ? "N/A" : (s.cat1.cf_structure_pass ? "是" : "否"),
-        s.is_financial ? "N/A" : s.cat1.ar_rev_latest_pct,
-        s.is_financial ? "N/A" : (s.cat1.ar_trend_warning ? "警示" : "正常"),
-        s.cat2.roe_pct, s.cat2.net_margin_pct, s.cat2.asset_turnover, s.cat2.leverage,
-        s.is_financial ? "N/A" : s.cat3.total_debt_ratio_pct,
-        s.is_financial ? "N/A" : s.cat3.adj_debt_ratio_pct,
-        s.is_financial ? "N/A" : s.cat3.dio,
-        s.is_financial ? "N/A" : (s.cat3.inv_warning ? "警示" : "正常"),
-        s.is_financial ? "N/A" : s.cat4.current_ratio_pct,
-        s.is_financial ? "N/A" : (s.cat4.no_short_debt ? "無短債" : (s.cat4.short_debt_coverage_pct ?? "")),
-        s.cat5.eps_ttm, s.cat5.pass ? "是" : "否", s.cat6.per ?? "", s.cat6.pbr ?? "",
-        s.cat7.vol_6m_growth_pct, s.cat7.macd_above_zero_pass ? "是" : "否", vpStr,
+        s.stock_id, s.name, s.industry_name, statusLabel[s.sync_status || "full"] || "完整8項",
+        s.is_financial ? "是" : "否", s.is_holding ? "是" : "否",
+        s.close ?? "", s.change_pct ?? "", s.score, s.max_score,
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.ocf_to_ni ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.adj_fcf_ttm_m ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.div_inv_ttm_m ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.fcf_to_ni_pct ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.cf_structure_pass ? "是" : "否"),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.ar_rev_latest_pct ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat1.ar_trend_warning ? "警示" : "正常"),
+        hasFin ? (s.cat2.roe_pct ?? "") : "",
+        hasFin ? (s.cat2.net_margin_pct ?? "") : "",
+        hasFin ? (s.cat2.asset_turnover ?? "") : "",
+        hasFin ? (s.cat2.leverage ?? "") : "",
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat3.total_debt_ratio_pct ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat3.adj_debt_ratio_pct ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat3.dio ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat3.inv_warning ? "警示" : "正常"),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat4.current_ratio_pct ?? ""),
+        s.is_financial ? "N/A" : !hasFin ? "" : (s.cat4.no_short_debt ? "無短債" : (s.cat4.short_debt_coverage_pct ?? "")),
+        hasFin ? (s.cat5.eps_ttm ?? "") : "",
+        hasFin ? (s.cat5.pass ? "是" : "否") : "",
+        s.cat6.per ?? "", s.cat6.pbr ?? "",
+        hasTech ? (s.cat7.vol_6m_growth_pct ?? "") : "",
+        hasTech ? (s.cat7.macd_above_zero_pass ? "是" : "否") : "",
+        vpStr,
       ];
       lines.push(vals.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(","));
     }
@@ -1130,8 +1297,13 @@
     state.meta = payload.meta;
     state.stocks = payload.stocks || [];
 
+    const fullCnt = state.meta.full_synced_stocks ?? state.stocks.filter((s) => (s.sync_status || "full") === "full").length;
+    const syncNote =
+      fullCnt < state.meta.total_stocks
+        ? `（已完整分析 8 大項 ${fullCnt} 檔，其餘隨每日排程自動補齊）`
+        : "";
     $("metaSubtitle").textContent =
-      `資料基準日：${state.meta.trade_date} ｜ 共 ${state.meta.total_stocks} 檔上市公司 ｜ ${state.meta.data_source}`;
+      `資料基準日：${state.meta.trade_date} ｜ 共 ${state.meta.total_stocks} 檔上市公司${syncNote} ｜ ${state.meta.data_source}`;
 
     const indSel = $("industrySelect");
     for (const ind of state.meta.industries || []) {
