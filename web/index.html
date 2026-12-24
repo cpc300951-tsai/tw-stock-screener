@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>台股上市 8 大項選股健檢清單 — 基本面・杜邦・量價篩選器</title>
+  <meta name="description" content="台灣股市上市公司 8 大項重要資訊篩選清單：現金流含金量、杜邦 ROE 分析、好負債與存貨防雷、短期償債門檻、近四季 EPS YoY 成長、PER/PBR 估值、日線 MACD 與 12 種量價關係。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230f4c81'/%3E%3Ctext x='16' y='21' font-family='sans-serif' font-size='13' font-weight='700' fill='white' text-anchor='middle'%3ETW%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-left">
+      <div class="brand-mark" aria-hidden="true">TW</div>
+      <div>
+        <h1>台股上市 8 大項選股健檢清單</h1>
+        <p class="subtitle" id="metaSubtitle">載入市場預計算快照中...</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button type="button" id="btnWatchlistOnly" class="btn btn-ghost" title="僅顯示已收藏的自選股">
+        <span class="star-icon">★</span> 自選股 <span class="badge-count" id="watchlistCount">0</span>
+      </button>
+      <button type="button" id="btnToggleWide" class="btn btn-outline" title="在精簡分組與全展開大寬表之間切換">
+        全展開寬表
+      </button>
+      <button type="button" id="btnExportCsv" class="btn btn-primary">
+        匯出 CSV
+      </button>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <!-- Filter Control Bar -->
+    <section class="filter-panel" aria-label="篩選條件區">
+      <div class="filter-row primary-row">
+        <div class="search-group">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="9" cy="9" r="6" />
+              <path d="M13.5 13.5L17 17" stroke-linecap="round" />
+            </svg>
+            <input type="text" id="searchInput" placeholder="輸入股號或公司名（例：9933、2330、台積電）..." autocomplete="off" />
+          </div>
+          <select id="industrySelect" class="select-input" aria-label="篩選產業別">
+            <option value="">全部上市產業</option>
+          </select>
+          <button type="button" id="btnSearchStock" class="btn btn-primary">搜尋</button>
+        </div>
+
+        <button type="button" id="btnStrictPreset" class="btn btn-strict" title="一鍵套用核心財務健全＋成長＋多頭條件">
+          一鍵嚴選
+        </button>
+
+        <label class="checkbox-pill">
+          <input type="checkbox" id="chkExcludeFinancial" />
+          <span>排除金融保險業</span>
+        </label>
+
+        <button type="button" id="btnToggleAdvanced" class="btn btn-ghost">
+          數值門檻與 12 量價 <span id="advArrow">▾</span>
+        </button>
+
+        <button type="button" id="btnSavePreset" class="btn btn-ghost" title="將目前篩選條件儲存在本機瀏覽器">
+          儲存條件
+        </button>
+
+        <button type="button" id="btnResetFilters" class="btn btn-text">
+          重設
+        </button>
+      </div>
+
+      <!-- 8-Category Quick Toggle Switches -->
+      <div class="filter-row cat-toggle-row" id="catToggleGroup" role="group" aria-label="8大項快速條件過濾">
+        <span class="row-label">8 大項條件：</span>
+        <button type="button" class="cat-chip" data-cat="cat1">1. 現金流健全</button>
+        <button type="button" class="cat-chip" data-cat="cat2">2. 杜邦 ROE 健康</button>
+        <button type="button" class="cat-chip" data-cat="cat3">3. 資產負債無雷</button>
+        <button type="button" class="cat-chip" data-cat="cat4">4. 短期償債安全</button>
+        <button type="button" class="cat-chip" data-cat="cat5">5. EPS 連 4 季 YoY</button>
+        <button type="button" class="cat-chip" data-cat="cat6">6. 低估值 (PER/PBR)</button>
+        <button type="button" class="cat-chip" data-cat="cat7">7. 量增＋MACD 零軸上</button>
+        <button type="button" class="cat-chip" data-cat="cat8">8. 量價偏多訊號</button>
+      </div>
+
+      <!-- Collapsible Advanced Thresholds & 12 Volume-Price Tags -->
+      <div class="advanced-panel" id="advancedPanel" hidden>
+        <div class="threshold-grid">
+          <label class="num-field">
+            <span>本益比 PER ≤</span>
+            <input type="number" id="maxPer" step="1" min="1" max="200" placeholder="不限" />
+          </label>
+          <label class="num-field">
+            <span>股價淨值比 PBR ≤</span>
+            <input type="number" id="maxPbr" step="0.1" min="0.1" max="50" placeholder="不限" />
+          </label>
+          <label class="num-field">
+            <span>杜邦 ROE ≥ (%)</span>
+            <input type="number" id="minRoe" step="1" min="-50" max="100" placeholder="不限" />
+          </label>
+          <label class="num-field">
+            <span>杜邦槓桿率 ≤ (倍)</span>
+            <input type="number" id="maxLeverage" step="0.1" min="1" max="20" placeholder="不限" />
+          </label>
+          <label class="num-field">
+            <span>調整負債比 ≤ (%)</span>
+            <input type="number" id="maxAdjDebt" step="5" min="0" max="100" placeholder="不限" />
+          </label>
+          <label class="num-field">
+            <span>最低達標數 ≥</span>
+            <input type="number" id="minScore" step="1" min="0" max="8" placeholder="0" />
+          </label>
+        </div>
+
+        <div class="vp-filter-block">
+          <div class="vp-filter-head">
+            <span class="row-label">第 8 項・12 種量價關係複選（符合任一勾選標籤即顯示）：</span>
+            <button type="button" id="btnClearVp" class="btn-inline-clear">清除量價標籤</button>
+          </div>
+          <div class="vp-pills" id="vpFilterPills"></div>
+        </div>
+
+        <div class="saved-presets-bar" id="savedPresetsBar" hidden>
+          <span class="row-label">本機儲存條件：</span>
+          <div id="savedPresetsList" class="preset-chips"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Compact Stats Strip & Column Group Tabs -->
+    <section class="toolbar-strip">
+      <div class="group-tabs" id="groupTabs" role="tablist" aria-label="欄位群組分頁">
+        <button type="button" class="tab-btn active" data-tab="overview" role="tab">總覽燈號</button>
+        <button type="button" class="tab-btn" data-tab="cashflow" role="tab">一、現金流</button>
+        <button type="button" class="tab-btn" data-tab="dupont" role="tab">二、杜邦 ROE</button>
+        <button type="button" class="tab-btn" data-tab="balance" role="tab">三四、負債與償債</button>
+        <button type="button" class="tab-btn" data-tab="eps_val" role="tab">五六、EPS 與估值</button>
+        <button type="button" class="tab-btn" data-tab="tech_vp" role="tab">七八、技術與量價</button>
+        <button type="button" class="tab-btn" data-tab="wide" role="tab">全展開寬表</button>
+      </div>
+      <div class="stats-inline" id="statsInline"></div>
+    </section>
+
+    <!-- Data Table Container -->
+    <section class="table-card">
+      <div class="table-scroll" id="tableScroll">
+        <table class="screener-table" id="screenerTable">
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+      <div class="empty-state" id="emptyState" hidden>
+        <p id="emptyStateTitle">目前沒有符合所有篩選條件的上市公司。</p>
+        <div id="emptyExtLinks" class="ext-links-row" hidden></div>
+        <button type="button" id="btnEmptyReset" class="btn btn-outline">重設所有篩選條件</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Right-Side Detail Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="detail-drawer" id="detailDrawer" aria-label="個股 8 大項詳情" hidden>
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <span class="drawer-code" id="drawerCode">2330</span>
+          <h2 class="drawer-name" id="drawerName">台積電</h2>
+          <span class="tag-pill neutral" id="drawerIndustry">半導體業</span>
+          <span class="tag-pill hold" id="drawerHolding" hidden>控股公司</span>
+          <span class="tag-pill na" id="drawerFinBadge" hidden>金融業・部分指標不適用</span>
+        </div>
+        <div class="drawer-price-row">
+          <span class="drawer-price" id="drawerPrice">--</span>
+          <span class="drawer-change" id="drawerChange">--</span>
+          <span class="drawer-score-badge" id="drawerScore">--</span>
+        </div>
+        <div class="ext-links-row" id="drawerExtLinks"></div>
+      </div>
+      <div class="drawer-header-actions">
+        <button type="button" id="drawerStarBtn" class="btn btn-ghost" title="加入/移除自選股">★</button>
+        <button type="button" id="drawerCloseBtn" class="btn-icon-close" aria-label="關閉詳情">✕</button>
+      </div>
+    </div>
+
+    <div class="drawer-tabs" id="drawerTabs">
+      <button type="button" class="drawer-tab active" data-dtab="checklist">8 大項體檢明細</button>
+      <button type="button" class="drawer-tab" data-dtab="kline">日 K・量能・MACD</button>
+      <button type="button" class="drawer-tab" data-dtab="trends">近 8 季趨勢圖</button>
+    </div>
+
+    <div class="drawer-body">
+      <div id="drawerPanelChecklist" class="drawer-panel"></div>
+      <div id="drawerPanelKline" class="drawer-panel" hidden>
+        <div class="chart-legend-bar" id="klineLegend"></div>
+        <div class="kline-wrap">
+          <canvas id="klineCanvas"></canvas>
+          <div class="chart-tooltip" id="klineTooltip" hidden></div>
+        </div>
+        <div class="drawer-vp-box" id="drawerVpNotes"></div>
+      </div>
+      <div id="drawerPanelTrends" class="drawer-panel" hidden>
+        <div class="mini-charts-grid">
+          <div class="mini-chart-card">
+            <div class="mini-chart-head">
+              <h3>應收帳款 / 營收 (%) — 近 8 季</h3>
+              <span id="trendArBadge"></span>
+            </div>
+            <canvas id="chartArRev"></canvas>
+          </div>
+          <div class="mini-chart-card">
+            <div class="mini-chart-head">
+              <h3>存貨總額 (百萬) & 存貨週轉天數 DIO</h3>
+              <span id="trendInvBadge"></span>
+            </div>
+            <canvas id="chartInvDio"></canvas>
+          </div>
+          <div class="mini-chart-card">
+            <div class="mini-chart-head">
+              <h3>近 8 季單季 EPS (元) 與年增檢核</h3>
+              <span id="trendEpsBadge"></span>
+            </div>
+            <canvas id="chartEps"></canvas>
+          </div>
+          <div class="mini-chart-card">
+            <div class="mini-chart-head">
+              <h3>杜邦分析三因子 (淨利率% / 週轉率 / 槓桿率)</h3>
+              <span id="trendDupontBadge"></span>
+            </div>
+            <canvas id="chartDupont"></canvas>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="./data/screener_snapshot.js"></script>
+  <script src="./charts.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

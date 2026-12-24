@@ -1,0 +1,73 @@
+name: Daily TWSE Post-Market Sync & Deploy
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    # Mon-Fri 16:30 Asia/Taipei (08:30 UTC), after TWSE post-market data publishes
+    - cron: "30 8 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      stocks:
+        description: "優先同步之股號（逗號分隔，可留空）"
+        required: false
+        default: "9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101"
+      max_finmind:
+        description: "本次最多回補幾家未同步公司（免費版建議 80~120）"
+        required: false
+        default: "100"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore cached SQLite market database
+        uses: actions/cache@v4
+        with:
+          path: data/market.db
+          key: twse-market-db-${{ github.run_id }}
+          restore-keys: |
+            twse-market-db-
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run TWSE + FinMind daily sync & metrics engine
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          PRIORITY="${{ github.event.inputs.stocks || '9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101' }}"
+          MAX_CNT="${{ github.event.inputs.max_finmind || '100' }}"
+          python3 -m pipeline.run_sync --mode live --max-finmind "$MAX_CNT" --stocks "$PRIORITY"
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload web directory as Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
