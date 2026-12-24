@@ -18,6 +18,10 @@
       </div>
     </div>
     <div class="header-actions">
+      <button type="button" id="btnRefreshQuotes" class="btn btn-refresh" title="即時連線台灣證交所 OpenAPI 與盤中行情，刷新全體上市公司最新股價與 PER／PBR">
+        <span class="refresh-icon" aria-hidden="true">↻</span>
+        <span class="refresh-label">刷新股價</span>
+      </button>
       <button type="button" id="btnWatchlistOnly" class="btn btn-ghost" title="僅顯示已收藏的自選股">
         <span class="star-icon">★</span> 自選股 <span class="badge-count" id="watchlistCount">0</span>
       </button>
@@ -31,6 +35,15 @@
   </header>
 
   <main class="app-main">
+    <!-- Live Quote Refresh Status Bar -->
+    <div class="refresh-status-bar" id="refreshStatusBar" role="status" aria-live="polite" hidden>
+      <div class="refresh-status-text" id="refreshStatusText"></div>
+      <div class="refresh-status-actions">
+        <a class="ext-link-pill" href="https://github.com/cpc300951-tsai/tw-stock-screener/actions/workflows/daily-sync.yml" target="_blank" rel="noopener" title="前往 GitHub Actions 手動觸發雲端全市場財報與日 K 同步">雲端財報同步 ↗</a>
+        <button type="button" id="btnCloseRefreshStatus" class="btn-icon-mini" aria-label="關閉提示">✕</button>
+      </div>
+    </div>
+
     <!-- Filter Control Bar -->
     <section class="filter-panel" aria-label="篩選條件區">
       <div class="filter-row primary-row">
@@ -173,6 +186,9 @@
           <span class="drawer-price" id="drawerPrice">--</span>
           <span class="drawer-change" id="drawerChange">--</span>
           <span class="drawer-score-badge" id="drawerScore">--</span>
+          <button type="button" id="btnRefreshSingle" class="btn-refresh-mini" title="即時向台灣證交所抓取此股最新／盤中報價">
+            <span class="refresh-icon" aria-hidden="true">↻</span> 即時價
+          </button>
         </div>
         <div class="ext-links-row" id="drawerExtLinks"></div>
       </div>

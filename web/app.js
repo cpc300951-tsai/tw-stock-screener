@@ -1252,6 +1252,21 @@
       if (tr) openDrawer(tr.dataset.stock);
     });
 
+    // Live quote refresh controls
+    if ($("btnRefreshQuotes")) {
+      $("btnRefreshQuotes").addEventListener("click", refreshAllMarketQuotes);
+    }
+    if ($("btnCloseRefreshStatus")) {
+      $("btnCloseRefreshStatus").addEventListener("click", () => {
+        $("refreshStatusBar").hidden = true;
+      });
+    }
+    if ($("btnRefreshSingle")) {
+      $("btnRefreshSingle").addEventListener("click", () => {
+        if (state.selectedStockId) refreshSingleStockQuote(state.selectedStockId);
+      });
+    }
+
     // Drawer events
     $("drawerBackdrop").addEventListener("click", closeDrawer);
     $("drawerCloseBtn").addEventListener("click", closeDrawer);
@@ -1283,6 +1298,511 @@
     });
   }
 
+  /* ==================== Live Quote Refresh (TWSE OpenAPI + Intraday MIS + FinMind) ==================== */
+  const TWSE_STOCK_DAY_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL";
+  const TWSE_BWIBBU_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL";
+  const TWSE_MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp";
+  const FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data";
+
+  let isRefreshingAll = false;
+  let preferredRelayIdx = 0;
+
+  function parseTwseFloat(raw) {
+    if (raw === null || raw === undefined) return null;
+    const cleaned = String(raw).replace(/[,+X\s]/gi, "").trim();
+    if (!cleaned || cleaned === "-" || cleaned === "--" || cleaned.toLowerCase() === "n/a" || cleaned.toLowerCase() === "null") {
+      return null;
+    }
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseRocOrIsoDate(raw) {
+    const s = String(raw || "").trim().replace(/[/-]/g, "");
+    if (/^\d{7}$/.test(s)) {
+      const y = Number(s.slice(0, 3)) + 1911;
+      return `${y}-${s.slice(3, 5)}-${s.slice(5, 7)}`;
+    }
+    if (/^\d{8}$/.test(s)) {
+      return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    }
+    return "";
+  }
+
+  function formatTaipeiTime(dt = new Date()) {
+    try {
+      return new Intl.DateTimeFormat("zh-TW", {
+        timeZone: "Asia/Taipei",
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }).format(dt);
+    } catch (_) {
+      return dt.toTimeString().slice(0, 8);
+    }
+  }
+
+  function isTaipeiMarketHours(dt = new Date()) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Taipei",
+        weekday: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(dt);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || "";
+      const wd = get("weekday");
+      if (wd === "Sat" || wd === "Sun") return false;
+      const mins = Number(get("hour")) * 60 + Number(get("minute"));
+      return mins >= 9 * 60 && mins <= 13 * 60 + 40;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function fetchWithTimeout(url, timeoutMs = 8500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return await resp.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchJsonWithCorsFallback(targetUrl, timeoutMs = 8500) {
+    const builders = [
+      { label: "直連", build: (u) => u },
+      { label: "代理通道 1", build: (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}` },
+      { label: "代理通道 2", build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
+      { label: "代理通道 3", build: (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}` },
+    ];
+    const order = [];
+    for (let i = 0; i < builders.length; i++) {
+      order.push((preferredRelayIdx + i) % builders.length);
+    }
+
+    let lastErr = null;
+    for (const idx of order) {
+      const candidate = builders[idx];
+      try {
+        const data = await fetchWithTimeout(candidate.build(targetUrl), timeoutMs);
+        if (data && (Array.isArray(data) || typeof data === "object")) {
+          preferredRelayIdx = idx;
+          return { data, via: candidate.label };
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("無法連線至目標來源");
+  }
+
+  function recalcStockValuationAndScore(stock) {
+    if (!stock.cat6) stock.cat6 = { pass: null, per: null, pbr: null };
+    if ((stock.cat6.per === null || stock.cat6.per === undefined) && stock.close > 0 && stock.cat5 && stock.cat5.eps_ttm > 0) {
+      stock.cat6.per = Number((stock.close / stock.cat5.eps_ttm).toFixed(2));
+    }
+    const per = stock.cat6.per;
+    const pbr = stock.cat6.pbr;
+    const cat6Pass =
+      per !== null || pbr !== null
+        ? Boolean(per !== null && per > 0 && per <= 18.0 && pbr !== null && pbr > 0 && pbr <= 2.0)
+        : null;
+    stock.cat6.pass = cat6Pass;
+    if (!stock.cat_pass) stock.cat_pass = {};
+    stock.cat_pass.cat6 = cat6Pass;
+
+    const applicable = Object.values(stock.cat_pass).filter((v) => v !== null && v !== undefined);
+    stock.score = applicable.filter((v) => v === true).length;
+    stock.max_score = applicable.length;
+
+    if (stock.sync_status === "listed_only" && stock.close !== null) {
+      stock.sync_status = "quote_only";
+    }
+  }
+
+  function createEmptyQuoteOnlyStock(stockId, name) {
+    return {
+      stock_id: stockId,
+      name: name || stockId,
+      industry_code: "20",
+      industry_name: "其他",
+      is_financial: false,
+      is_holding: /投控|控股/.test(name || ""),
+      sync_status: "quote_only",
+      has_fin: false,
+      has_tech: false,
+      has_chart: false,
+      latest_quarter: "",
+      trade_date: "",
+      close: null,
+      change: null,
+      change_pct: null,
+      volume_lots: 0,
+      score: 0,
+      max_score: 0,
+      cat_pass: { cat1: null, cat2: null, cat3: null, cat4: null, cat5: null, cat6: null, cat7: null, cat8: null },
+      cat1: { pass: null, sub_pass: null, ocf_ttm_m: null, icf_ttm_m: null, fcf_fin_ttm_m: null, capex_ttm_m: null, div_inv_ttm_m: null, adj_fcf_ttm_m: null, net_income_ttm_m: null, ocf_to_ni: null, ocf_to_ni_pass: null, fcf_to_ni_pct: null, fcf_to_ni_pass: null, cf_structure_pass: null, ar_rev_latest_pct: null, ar_trend_warning: null, ar_trend_pass: null },
+      cat2: { pass: null, roe_pct: null, net_margin_pct: null, asset_turnover: null, leverage: null, driver: "財報待同步" },
+      cat3: { pass: null, total_debt_ratio_pct: null, adj_debt_ratio_pct: null, good_debt_ratio_pct: null, contract_liab_m: null, accounts_payable_m: null, debt_pass: null, inventory_m: null, dio: null, low_inv_industry: null, inv_warning: null, inv_pass: null },
+      cat4: { pass: null, current_ratio_pct: null, current_ratio_pass: null, short_debt_coverage_pct: null, no_short_debt: false, short_debt_m: null, liquid_cash_ar_m: null, short_debt_pass: null },
+      cat5: { pass: null, eps_ttm: null, latest_q_eps: null, latest_q_yoy_pct: null, quarters: [] },
+      cat6: { pass: null, per: null, pbr: null },
+      cat7: { pass: null, vol_ma20_lots: null, vol_ma60_lots: null, vol_ma120_lots: null, vol_6m_growth_pct: null, vol_uptrend_pass: null, dif: null, signal: null, osc: null, macd_above_zero_pass: null },
+      cat8: { tags: [], bullish_pass: null, price_pctile_240: null, vol_pctile_240: null, price_7d_ret: null, vol_change_ratio: null, signal_markers: [] },
+    };
+  }
+
+  async function applyTwseMisBatch(stockIds, stockMap) {
+    if (!stockIds.length) return { updated: 0, latestTime: "" };
+    const uniq = [...new Set(stockIds)].slice(0, 40);
+    const exCh = uniq.map((id) => `tse_${id}.tw`).join("|");
+    const url = `${TWSE_MIS_URL}?ex_ch=${encodeURIComponent(exCh)}&json=1&delay=0&_=${Date.now()}`;
+    const { data } = await fetchJsonWithCorsFallback(url, 8000);
+    const arr = (data && Array.isArray(data.msgArray)) ? data.msgArray : [];
+    let updated = 0;
+    let latestTime = "";
+
+    for (const item of arr) {
+      const sid = String(item.c || "").trim();
+      const s = stockMap.get(sid);
+      if (!s) continue;
+      const prevClose = parseTwseFloat(item.y);
+      let price = parseTwseFloat(item.z);
+      if (price === null || price <= 0) {
+        const bid0 = parseTwseFloat(String(item.b || "").split("_")[0]);
+        const ask0 = parseTwseFloat(String(item.a || "").split("_")[0]);
+        price = (bid0 && bid0 > 0) ? bid0 : (ask0 && ask0 > 0) ? ask0 : prevClose;
+      }
+      if (price === null || price <= 0) continue;
+
+      s.close = Number(price.toFixed(2));
+      if (prevClose !== null && prevClose > 0) {
+        s.change = Number((price - prevClose).toFixed(2));
+        s.change_pct = Number(((s.change / prevClose) * 100).toFixed(2));
+      }
+      const vol = parseTwseFloat(item.v);
+      if (vol !== null) s.volume_lots = Math.round(vol);
+      const d = parseRocOrIsoDate(item.d);
+      if (d) s.trade_date = d;
+      if (item.t && String(item.t) > latestTime) latestTime = String(item.t);
+      recalcStockValuationAndScore(s);
+      updated += 1;
+    }
+    return { updated, latestTime };
+  }
+
+  function showRefreshStatus(type, htmlMsg) {
+    const bar = $("refreshStatusBar");
+    bar.hidden = false;
+    bar.className = `refresh-status-bar is-${type}`;
+    $("refreshStatusText").innerHTML = htmlMsg;
+  }
+
+  function updateMetaSubtitle(liveRefreshTime) {
+    if (!state.meta) return;
+    const total = state.stocks.length || state.meta.total_stocks || 0;
+    const fullCnt = state.stocks.filter((s) => (s.sync_status || "full") === "full").length;
+    const syncNote =
+      fullCnt < total
+        ? `（已完整分析 8 大項 ${fullCnt} 檔，其餘隨每日排程自動補齊）`
+        : "";
+    const liveNote = liveRefreshTime ? ` ｜ 即時刷新：${liveRefreshTime}` : "";
+    $("metaSubtitle").textContent =
+      `資料基準日：${state.meta.trade_date} ｜ 共 ${total} 檔上市公司${syncNote}${liveNote} ｜ ${state.meta.data_source}`;
+  }
+
+  function syncIndustryDropdown() {
+    const indSel = $("industrySelect");
+    const curVal = indSel.value;
+    const existing = new Set([...indSel.options].map((o) => o.value));
+    const industries = [...new Set(state.stocks.map((s) => s.industry_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hant"));
+    for (const ind of industries) {
+      if (!existing.has(ind)) {
+        const opt = document.createElement("option");
+        opt.value = ind;
+        opt.textContent = ind;
+        indSel.appendChild(opt);
+      }
+    }
+    if (curVal && industries.includes(curVal)) indSel.value = curVal;
+  }
+
+  async function refreshAllMarketQuotes() {
+    if (isRefreshingAll) return;
+    isRefreshingAll = true;
+    const btn = $("btnRefreshQuotes");
+    const labelEl = btn ? btn.querySelector(".refresh-label") : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("loading");
+    }
+    if (labelEl) labelEl.textContent = "更新中...";
+    showRefreshStatus("loading", "正在連線台灣證交所 OpenAPI（STOCK_DAY_ALL／BWIBBU_ALL）與最新快照，刷新全體上市公司股價與估值...");
+
+    let snapshotReloaded = false;
+    let updatedQuotes = 0;
+    let updatedVals = 0;
+    let intradayUpdated = 0;
+    let intradayTime = "";
+    let latestTradeDate = (state.meta && state.meta.trade_date) || "";
+    let liveVia = "";
+
+    try {
+      // 1. Check cache-busted cloud snapshot first so newly synced financials/charts appear immediately
+      try {
+        const snap = await fetchWithTimeout(`./data/screener_snapshot.json?t=${Date.now()}`, 6000);
+        if (snap && Array.isArray(snap.stocks) && snap.stocks.length > 0) {
+          state.meta = snap.meta;
+          state.stocks = snap.stocks;
+          chartCache.clear();
+          latestTradeDate = snap.meta.trade_date || latestTradeDate;
+          syncIndustryDropdown();
+          renderVpFilterPills();
+          snapshotReloaded = true;
+        }
+      } catch (_) {
+        // Offline file:// or unchanged snapshot; continue with in-memory stocks
+      }
+
+      const stockMap = new Map(state.stocks.map((s) => [s.stock_id, s]));
+
+      // 2. Fetch live full-market TWSE OpenAPI quotes + PER/PBR in parallel
+      const [dayRes, valRes] = await Promise.allSettled([
+        fetchJsonWithCorsFallback(TWSE_STOCK_DAY_ALL, 10000),
+        fetchJsonWithCorsFallback(TWSE_BWIBBU_ALL, 10000),
+      ]);
+
+      if (dayRes.status === "fulfilled" && Array.isArray(dayRes.value.data)) {
+        liveVia = dayRes.value.via;
+        for (const r of dayRes.value.data) {
+          const sid = String(r.Code || "").trim();
+          if (!/^\d{4}$/.test(sid)) continue;
+          const close = parseTwseFloat(r.ClosingPrice);
+          if (close === null || close <= 0) continue;
+
+          let s = stockMap.get(sid);
+          if (!s) {
+            s = createEmptyQuoteOnlyStock(sid, String(r.Name || sid).trim());
+            state.stocks.push(s);
+            stockMap.set(sid, s);
+          }
+
+          const chg = parseTwseFloat(r.Change);
+          const op = parseTwseFloat(r.OpeningPrice);
+          const volShares = parseTwseFloat(r.TradeVolume);
+          const d = parseRocOrIsoDate(r.Date);
+
+          s.close = Number(close.toFixed(2));
+          if (chg !== null) {
+            const prev = close - chg;
+            s.change = Number(chg.toFixed(2));
+            s.change_pct = prev > 0 ? Number(((chg / prev) * 100).toFixed(2)) : 0;
+          } else if (op !== null && op > 0) {
+            s.change = Number((close - op).toFixed(2));
+            s.change_pct = Number((((close - op) / op) * 100).toFixed(2));
+          }
+          if (volShares !== null) s.volume_lots = Math.floor(volShares / 1000);
+          if (d) {
+            s.trade_date = d;
+            if (d > latestTradeDate) latestTradeDate = d;
+          }
+          recalcStockValuationAndScore(s);
+          updatedQuotes += 1;
+        }
+      }
+
+      if (valRes.status === "fulfilled" && Array.isArray(valRes.value.data)) {
+        if (!liveVia) liveVia = valRes.value.via;
+        for (const v of valRes.value.data) {
+          const sid = String(v.Code || "").trim();
+          const s = stockMap.get(sid);
+          if (!s) continue;
+          const per = parseTwseFloat(v.PEratio);
+          const pbr = parseTwseFloat(v.PBratio);
+          if (per !== null) s.cat6.per = Number(per.toFixed(2));
+          if (pbr !== null) s.cat6.pbr = Number(pbr.toFixed(2));
+          recalcStockValuationAndScore(s);
+          updatedVals += 1;
+        }
+      }
+
+      // 3. During Taiwan trading hours or when inspecting a stock/subset, also pull live TWSE MIS intraday ticks
+      const visible = sortStocks(getFilteredStocks());
+      const misTargets = [];
+      if (state.selectedStockId) misTargets.push(state.selectedStockId);
+      for (const sid of state.watchlist) misTargets.push(sid);
+      if (isTaipeiMarketHours() || visible.length <= 40) {
+        for (const s of visible.slice(0, 40)) misTargets.push(s.stock_id);
+      }
+      if (misTargets.length > 0 && (isTaipeiMarketHours() || updatedQuotes === 0 || state.selectedStockId)) {
+        try {
+          const misRes = await applyTwseMisBatch(misTargets, stockMap);
+          intradayUpdated = misRes.updated;
+          intradayTime = misRes.latestTime;
+        } catch (_) {
+          // MIS intraday is best-effort enhancement
+        }
+      }
+
+      // 4. Native-CORS FinMind fallback if TWSE/MIS were blocked and user has a focused subset (<= 8 stocks)
+      let finmindUpdated = 0;
+      if (updatedQuotes === 0 && intradayUpdated === 0 && visible.length > 0 && visible.length <= 8) {
+        const d0 = new Date(Date.now() - 12 * 86400 * 1000).toISOString().slice(0, 10);
+        const results = await Promise.allSettled(
+          visible.map((s) =>
+            fetchWithTimeout(`${FINMIND_API_URL}?dataset=TaiwanStockPrice&data_id=${encodeURIComponent(s.stock_id)}&start_date=${d0}`, 7000)
+              .then((json) => ({ s, rows: (json && Array.isArray(json.data)) ? json.data : [] }))
+          )
+        );
+        for (const r of results) {
+          if (r.status !== "fulfilled" || !r.value.rows.length) continue;
+          const { s, rows } = r.value;
+          const last = rows[rows.length - 1];
+          const close = parseTwseFloat(last.close);
+          const spread = parseTwseFloat(last.spread);
+          const vol = parseTwseFloat(last.Trading_Volume);
+          if (close === null || close <= 0) continue;
+          s.close = Number(close.toFixed(2));
+          if (spread !== null) {
+            const prev = close - spread;
+            s.change = Number(spread.toFixed(2));
+            s.change_pct = prev > 0 ? Number(((spread / prev) * 100).toFixed(2)) : 0;
+          }
+          if (vol !== null) s.volume_lots = Math.floor(vol / 1000);
+          if (last.date) {
+            s.trade_date = String(last.date);
+            if (s.trade_date > latestTradeDate) latestTradeDate = s.trade_date;
+          }
+          recalcStockValuationAndScore(s);
+          finmindUpdated += 1;
+        }
+      }
+
+      if (state.meta) {
+        if (latestTradeDate) state.meta.trade_date = latestTradeDate;
+        state.meta.total_stocks = state.stocks.length;
+      }
+
+      const nowStr = formatTaipeiTime();
+      if (updatedQuotes > 0 || intradayUpdated > 0 || finmindUpdated > 0) {
+        updateMetaSubtitle(nowStr);
+        renderTable();
+        if (state.selectedStockId && !$("detailDrawer").hidden) {
+          openDrawer(state.selectedStockId);
+        }
+        const parts = [];
+        if (updatedQuotes > 0) parts.push(`<strong>${updatedQuotes}</strong> 檔全市場收盤價`);
+        if (updatedVals > 0) parts.push(`<strong>${updatedVals}</strong> 檔 PER／PBR`);
+        if (intradayUpdated > 0) {
+          parts.push(`<strong>${intradayUpdated}</strong> 檔盤中即時撮合價${intradayTime ? `（${intradayTime}）` : ""}`);
+        }
+        if (finmindUpdated > 0) parts.push(`<strong>${finmindUpdated}</strong> 檔 FinMind 最新日行情`);
+        showRefreshStatus(
+          "success",
+          `<strong>✓ 即時股價刷新完成</strong>：已更新 ${parts.join("、")}（基準日 ${latestTradeDate || "最新"}，更新時間 ${nowStr}）。`
+        );
+      } else {
+        updateMetaSubtitle(snapshotReloaded ? `${nowStr} 快照` : "");
+        renderTable();
+        showRefreshStatus(
+          "warn",
+          `<strong>⚠ 瀏覽器跨域安全限制暫無法直連證交所／FinLab／Goodinfo／玩股網</strong>，${snapshotReloaded ? "已為您重新載入雲端最新快照" : "保留目前快照資料"}（基準日 ${latestTradeDate || "—"}）。建議點擊右側「雲端財報同步 ↗」由伺服器端抓取全市場最新資料，或點個股列直接開啟 FinLab／Goodinfo／玩股網。`
+        );
+      }
+    } catch (err) {
+      showRefreshStatus(
+        "warn",
+        `<strong>⚠ 即時刷新發生錯誤</strong>（${escapeHtml(err.message || "網路異常")}）。請稍後重試，或點擊右側「雲端財報同步 ↗」更新雲端資料。`
+      );
+    } finally {
+      isRefreshingAll = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove("loading");
+      }
+      if (labelEl) labelEl.textContent = "刷新股價";
+    }
+  }
+
+  async function refreshSingleStockQuote(stockId) {
+    const s = state.stocks.find((x) => x.stock_id === stockId);
+    if (!s) return;
+    const btn = $("btnRefreshSingle");
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("loading");
+    }
+
+    let ok = false;
+    let srcLabel = "";
+    try {
+      // 1. Try TWSE MIS real-time quote first
+      const stockMap = new Map([[s.stock_id, s]]);
+      const misRes = await applyTwseMisBatch([s.stock_id], stockMap);
+      if (misRes.updated > 0) {
+        ok = true;
+        srcLabel = misRes.latestTime ? `證交所即時行情 ${misRes.latestTime}` : "證交所即時行情";
+      }
+    } catch (_) {
+      // Fall through to FinMind native-CORS API
+    }
+
+    if (!ok) {
+      try {
+        const d0 = new Date(Date.now() - 12 * 86400 * 1000).toISOString().slice(0, 10);
+        const url = `${FINMIND_API_URL}?dataset=TaiwanStockPrice&data_id=${encodeURIComponent(s.stock_id)}&start_date=${d0}`;
+        const json = await fetchWithTimeout(url, 8000);
+        const rows = (json && Array.isArray(json.data)) ? json.data : [];
+        if (rows.length > 0) {
+          const last = rows[rows.length - 1];
+          const close = parseTwseFloat(last.close);
+          const spread = parseTwseFloat(last.spread);
+          const vol = parseTwseFloat(last.Trading_Volume);
+          if (close !== null && close > 0) {
+            s.close = Number(close.toFixed(2));
+            if (spread !== null) {
+              const prev = close - spread;
+              s.change = Number(spread.toFixed(2));
+              s.change_pct = prev > 0 ? Number(((spread / prev) * 100).toFixed(2)) : 0;
+            }
+            if (vol !== null) s.volume_lots = Math.floor(vol / 1000);
+            if (last.date) s.trade_date = String(last.date);
+            recalcStockValuationAndScore(s);
+            ok = true;
+            srcLabel = `FinMind 日行情 (${last.date})`;
+          }
+        }
+      } catch (_) {
+        // Both sources unreachable
+      }
+    }
+
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("loading");
+    }
+
+    const nowStr = formatTaipeiTime();
+    if (ok) {
+      openDrawer(s.stock_id);
+      showRefreshStatus(
+        "success",
+        `<strong>✓ 已更新 ${escapeHtml(s.stock_id)} ${escapeHtml(s.name)} 最新報價</strong>：收盤／現價 <strong>${fmtNum(s.close, 2)}</strong>（${s.change > 0 ? "+" : ""}${fmtNum(s.change_pct, 2, "%")}，來源：${escapeHtml(srcLabel)}，${nowStr}）。`
+      );
+    } else {
+      showRefreshStatus(
+        "warn",
+        `<strong>⚠ 暫無法即時連線抓取 ${escapeHtml(s.stock_id)} 報價</strong>，請直接點擊下方 <strong>FinLab / Goodinfo / 玩股網 / 證交所</strong> 連結查看即時股價。`
+      );
+    }
+  }
+
   async function init() {
     bindEvents();
     saveWatchlist();
@@ -1297,22 +1817,8 @@
     state.meta = payload.meta;
     state.stocks = payload.stocks || [];
 
-    const fullCnt = state.meta.full_synced_stocks ?? state.stocks.filter((s) => (s.sync_status || "full") === "full").length;
-    const syncNote =
-      fullCnt < state.meta.total_stocks
-        ? `（已完整分析 8 大項 ${fullCnt} 檔，其餘隨每日排程自動補齊）`
-        : "";
-    $("metaSubtitle").textContent =
-      `資料基準日：${state.meta.trade_date} ｜ 共 ${state.meta.total_stocks} 檔上市公司${syncNote} ｜ ${state.meta.data_source}`;
-
-    const indSel = $("industrySelect");
-    for (const ind of state.meta.industries || []) {
-      const opt = document.createElement("option");
-      opt.value = ind;
-      opt.textContent = ind;
-      indSel.appendChild(opt);
-    }
-
+    updateMetaSubtitle("");
+    syncIndustryDropdown();
     renderVpFilterPills();
     renderTable();
   }
