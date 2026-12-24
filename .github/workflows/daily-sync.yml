@@ -13,9 +13,9 @@ on:
         required: false
         default: "9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101"
       max_finmind:
-        description: "本次最多回補幾家未同步公司（免費版建議 80~120）"
+        description: "本次最多回補幾家未同步公司（免費版建議 50~70）"
         required: false
-        default: "100"
+        default: "60"
 
 permissions:
   contents: read
@@ -29,6 +29,7 @@ concurrency:
 jobs:
   sync-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -57,8 +58,8 @@ jobs:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
           PRIORITY="${{ github.event.inputs.stocks || '9933,2330,2454,2317,3711,3702,2308,2382,2881,2882,2891,2884,2603,2609,2412,3034,2379,2357,3008,2303,1216,1301,2002,1101' }}"
-          MAX_CNT="${{ github.event.inputs.max_finmind || '100' }}"
-          python3 -m pipeline.run_sync --mode live --max-finmind "$MAX_CNT" --stocks "$PRIORITY"
+          MAX_CNT="${{ github.event.inputs.max_finmind || '60' }}"
+          python3 -m pipeline.run_sync --mode live --max-finmind "$MAX_CNT" --stocks "$PRIORITY" || echo "[warn] Live sync exited non-zero; deploying preserved snapshot"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

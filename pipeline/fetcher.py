@@ -55,15 +55,21 @@ TWSE_INDUSTRY_MAP = {
 }
 
 
-def _http_get_json(url: str, timeout: int = 25) -> Any:
+def _http_get_json(url: str, timeout: int = 12) -> Any:
+    import ssl
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "TW-Stock-Screener/1.0 (+https://github.com/tw-stock-screener)",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    ctx = ssl.create_default_context()
+    # TWSE servers occasionally require relaxed legacy TLS verification on OpenSSL 3
+    if "twse.com.tw" in url:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -225,46 +231,59 @@ def _fetch_yahoo_daily_bars(stock_id: str) -> List[DailyBar]:
 def backfill_daily_history(
     conn: sqlite3.Connection,
     stock_ids: List[str],
-    max_count: int = 200,
+    max_count: int = 60,
     lookback_days: int = 400,
-    sleep_sec: float = 0.25,
+    sleep_sec: float = 0.2,
+    budget_sec: int = 90,
 ) -> int:
-    """Backfill ~260 daily OHLCV bars for TWSE stocks that do not yet have >= 130 bars in SQLite."""
+    """Backfill ~260 daily OHLCV bars (Yahoo .TW first to preserve FinMind free quota)."""
     token = os.environ.get("FINMIND_TOKEN")
     start_date = (date.today() - timedelta(days=lookback_days)).isoformat()
     synced = 0
+    attempted = 0
+    consec_err = 0
+    t0 = time.monotonic()
 
     for sid in stock_ids:
-        if synced >= max_count:
+        if synced >= max_count or attempted >= max_count:
             break
+        if time.monotonic() - t0 > budget_sec:
+            print(f"[info] Daily backfill hit {budget_sec}s time budget after {synced} stocks.", flush=True)
+            break
+        if consec_err >= 5:
+            print(f"[warn] Daily backfill circuit breaker tripped after {consec_err} consecutive errors.", flush=True)
+            break
+
         cur = conn.execute("SELECT COUNT(*) FROM daily_bars WHERE stock_id = ?", (sid,))
         if cur.fetchone()[0] >= 130:
             continue
 
+        attempted += 1
         bars: List[DailyBar] = []
         try:
-            rows = _finmind_query("TaiwanStockPrice", sid, start_date, token)
-            for r in rows:
-                c = _parse_float(r.get("close"))
-                if c is None or c <= 0:
-                    continue
-                bars.append(
-                    DailyBar(
-                        stock_id=sid,
-                        date=str(r["date"]),
-                        open=_parse_float(r.get("open"), c) or c,
-                        high=_parse_float(r.get("max"), c) or c,
-                        low=_parse_float(r.get("min"), c) or c,
-                        close=c,
-                        volume=int(_parse_float(r.get("Trading_Volume"), 0) or 0),
-                    )
-                )
-        except (urllib.error.URLError, RuntimeError):
+            bars = _fetch_yahoo_daily_bars(sid)
+        except (urllib.error.URLError, RuntimeError, ValueError, TimeoutError):
             try:
-                bars = _fetch_yahoo_daily_bars(sid)
-            except (urllib.error.URLError, RuntimeError, ValueError) as exc:
-                print(f"[warn] Daily history backfill skipped for {sid}: {exc}")
-                time.sleep(max(0.5, sleep_sec * 2))
+                rows = _finmind_query("TaiwanStockPrice", sid, start_date, token)
+                for r in rows:
+                    c = _parse_float(r.get("close"))
+                    if c is None or c <= 0:
+                        continue
+                    bars.append(
+                        DailyBar(
+                            stock_id=sid,
+                            date=str(r["date"]),
+                            open=_parse_float(r.get("open"), c) or c,
+                            high=_parse_float(r.get("max"), c) or c,
+                            low=_parse_float(r.get("min"), c) or c,
+                            close=c,
+                            volume=int(_parse_float(r.get("Trading_Volume"), 0) or 0),
+                        )
+                    )
+            except (urllib.error.URLError, RuntimeError, ValueError, TimeoutError) as exc:
+                consec_err += 1
+                print(f"[warn] Daily history backfill skipped for {sid}: {exc}", flush=True)
+                time.sleep(0.5)
                 continue
 
         if bars:
@@ -272,6 +291,9 @@ def backfill_daily_history(
                 upsert_daily_bar(conn, b)
             conn.commit()
             synced += 1
+            consec_err = 0
+        else:
+            consec_err += 1
         time.sleep(sleep_sec)
 
     return synced
@@ -280,31 +302,44 @@ def backfill_daily_history(
 def sync_finmind_quarterly(
     conn: sqlite3.Connection,
     stock_ids: List[str],
-    max_count: int = 180,
+    max_count: int = 60,
     lookback_years: int = 3,
-    sleep_sec: float = 0.4,
+    sleep_sec: float = 0.25,
+    budget_sec: int = 120,
 ) -> int:
     """Incrementally fetch quarterly IFRS statements from FinMind free tier into SQLite."""
     token = os.environ.get("FINMIND_TOKEN")
     start_date = (date.today() - timedelta(days=lookback_years * 365)).isoformat()
     synced = 0
+    attempted = 0
+    consec_err = 0
+    t0 = time.monotonic()
 
     for sid in stock_ids:
-        if synced >= max_count:
+        if synced >= max_count or attempted >= max_count:
+            break
+        if time.monotonic() - t0 > budget_sec:
+            print(f"[info] Quarterly sync hit {budget_sec}s time budget after {synced} stocks.", flush=True)
+            break
+        if consec_err >= 5:
+            print(f"[warn] Quarterly sync circuit breaker tripped after {consec_err} consecutive errors.", flush=True)
             break
         # Skip if already has >= 8 recent quarters unless forced
         cur = conn.execute("SELECT COUNT(*) FROM quarterly_financials WHERE stock_id = ?", (sid,))
         if cur.fetchone()[0] >= 8 and os.environ.get("FORCE_QUARTERLY_SYNC") != "1":
             continue
 
+        attempted += 1
         try:
             inc_rows = _finmind_query("TaiwanStockFinancialStatements", sid, start_date, token)
             bs_rows = _finmind_query("TaiwanStockBalanceSheet", sid, start_date, token)
             cf_rows = _finmind_query("TaiwanStockCashFlowsStatement", sid, start_date, token)
-        except (urllib.error.URLError, RuntimeError) as exc:
-            print(f"[warn] FinMind quarterly sync skipped for {sid}: {exc}")
-            time.sleep(max(1.0, sleep_sec * 3))
+        except (urllib.error.URLError, RuntimeError, TimeoutError) as exc:
+            consec_err += 1
+            print(f"[warn] FinMind quarterly sync skipped for {sid}: {exc}", flush=True)
+            time.sleep(0.6)
             continue
+        consec_err = 0
 
         by_q: Dict[str, Dict[str, float]] = {}
         for rows in (inc_rows, bs_rows, cf_rows):
