@@ -2,7 +2,7 @@ name: Daily TWSE Post-Market Sync & Deploy
 
 on:
   push:
-    branches: ["main"]
+    branches: ["initial-release", "main"]
   schedule:
     # Mon-Fri 16:30 Asia/Taipei (08:30 UTC), after TWSE post-market data publishes
     - cron: "30 8 * * 1-5"
